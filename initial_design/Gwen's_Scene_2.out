@@ -1,0 +1,7 @@
+Ontario — Improved physical functioning and Worsened physical functioning, 2020–2021 to 2024–2025. Improved physical functioning went from 28.3% to 27.8%. Worsened physical functioning went from 35.2% to 34.4%.
+Paired evidence (Improved physical functioning, Worsened physical functioning): 2020–2021 (28.3%, 35.2%), 2021–2022 (28.7%, 34.6%), 2022–2023 (28.2%, 34.4%), 2023–2024 (27.8%, 34.3%), 2024–2025 (27.8%, 34.4%)
+Source: CIHI (cihi.csv), Ontario (Province/territory), Improved Physical Functioning in Long-Term Care, risk-adjusted rate by fiscal year
+CIHI (cihi.csv), Ontario (Province/territory), Worsened Physical Functioning in Long-Term Care, risk-adjusted rate by fiscal year
+Both rates can rise in the same year. The improved indicator includes residents who gained independence in transferring or moving around, and those who stayed fully independent. The worsened indicator includes residents who lost independence and those who continued to need full assistance. Residents who continued to need the same partial assistance can fall into neither group, so the rates do not have to add up to 100%. An increase in both published rates, by itself, gives no reason to conclude the data are wrong.
+CIHI definitions — https://www.cihi.ca/en/indicators/improved-physical-functioning-in-long-term-care and https://www.cihi.ca/en/indicators/worsened-physical-functioning-in-long-term-care
+Graph: graphs/line-ontario-improved-physical-functioning-in-long-term-care-and-worsened-phy-2020-2024-828810ee76.png
