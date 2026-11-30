@@ -1,0 +1,16 @@
+.graph-widget__period {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--dark-gray);
+  font-size: 14px;
+  letter-spacing: -0.3px;
+}
+.graph-widget__text {
+  display: flex;
+  flex-direction: column;
+  gap: 19px;
+  max-width: 474px;
+  line-height: normal;
+  letter-spacing: -0.2px;
+}

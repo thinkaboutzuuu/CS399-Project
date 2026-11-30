@@ -1,0 +1,12 @@
+.stat-card__value {
+  font-size: clamp(32px, 3.34vw, 48px);
+  font-weight: 500;
+  line-height: normal;
+  letter-spacing: -2px;
+}
+.stat-card__caption {
+  color: var(--dark-gray);
+  font-size: 14px;
+  line-height: normal;
+  letter-spacing: -0.3px;
+}

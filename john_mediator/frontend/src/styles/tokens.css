@@ -1,0 +1,22 @@
+/* Variables from the Figma file */
+:root {
+  --orange: #ffa500;
+  --mid-orange: #ffcd71;
+  --light-orange: #fff7e8; /* clicked card in the prototype */
+  --dark-orange: #734a00;
+  --dark-red: #b01212;
+  --light-green: #25cd25;
+  --black: #131313;
+  --dark-gray: #454545;
+  --mid-gray: #7d7d7d;
+  --light-gray: #f1f1f1;
+  --off-white: #f6f6f3;
+  --white: #ffffff;
+  --border: #d9d9d9;
+  --placeholder: #b3b3b3;
+
+  --gap: 16px;
+  --card-padding: 24px;
+  --card-radius: 16px;
+  --font: 'Inter', system-ui, sans-serif;
+}

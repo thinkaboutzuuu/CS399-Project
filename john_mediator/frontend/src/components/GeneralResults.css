@@ -1,0 +1,21 @@
+.general-results__content {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  animation: results-in 250ms ease-out;
+}
+.general-results__body {
+  font-size: 15px;
+  line-height: normal;
+  letter-spacing: -0.2px;
+  overflow-wrap: anywhere;
+}
+.general-results__question,
+.general-results__source { color: var(--dark-gray); font-size: 14px; }
+.general-results__error { color: var(--dark-red); }
+@keyframes results-in {
+  from { opacity: 0; transform: translateY(6px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .general-results__content { animation: none; }
+}
