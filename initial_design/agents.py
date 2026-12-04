@@ -13,6 +13,7 @@ from .charts import DEFAULT_GRAPH_DIR, Graph, generate_graph, text_only
 from .cihi import Place, Places
 from .family import DEFINITIONS, FUNCTION_PAIR, RESIDENT_SCOPE, Definition, ExplanationRequest, explain, functioning_explanation
 from .questions import local_cihi_request
+from .results_detail import with_detail
 from .trends import Evidence, Feedback, Query, RateTable, evaluate, parse_question, render
 
 
@@ -98,7 +99,8 @@ class Interaction(RoutedAgent):
             query, evidence = board.latest(Query), board.latest(Evidence)
             question = board.latest(Question).text
             graph = None if text_only(question) else await generate_graph(query, evidence, self.graph_dir, ctx.cancellation_token)
-            text = render(query, evidence)
+            # text = render(query, evidence)
+            text = with_detail(render(query, evidence), query, evidence)
             if {query.metric, query.other_metric} == set(FUNCTION_PAIR):
                 text += "\n" + functioning_explanation()
             elif query.place and query.metric in DEFINITIONS and not query.other_metric:

@@ -76,7 +76,7 @@ export default function Dashboard() {
         <div className="dashboard__row dashboard__row--bottom">
           <StatCard
             title="Conclusion"
-            value={result?.conclusion?.value ?? '\u2014'}
+            value={result?.conclusion?.value}
             caption={
               result?.conclusion?.caption ??
               (pending

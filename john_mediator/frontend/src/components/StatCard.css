@@ -12,3 +12,4 @@
 }
 .stat-card__value { overflow-wrap: anywhere; }
 .stat-card__value--long { font-size: 32px; letter-spacing: -1px; }
+.stat-card__caption--empty { color: var(--mid-gray); }
