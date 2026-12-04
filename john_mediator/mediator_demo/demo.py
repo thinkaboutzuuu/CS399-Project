@@ -1,9 +1,7 @@
 import argparse
 import asyncio
 import os
-import sys
 from dataclasses import dataclass
-from getpass import getpass
 
 from autogen_core import (
     AgentId,
@@ -15,12 +13,17 @@ from autogen_core import (
 from autogen_core.models import ChatCompletionClient, SystemMessage, UserMessage
 from openai import APIStatusError, APITimeoutError
 
-from mediation import MediationError, Query, mediate, rewrite_with_rules
+if __package__:
+    from .cihi_data import ANTIPSYCHOTICS, CIHI_PATH, FALLS, national_ltc_rates
+    from .mediation import MediationError, Query, mediate, rewrite_with_rules
+else:
+    from cihi_data import ANTIPSYCHOTICS, CIHI_PATH, FALLS, national_ltc_rates
+    from mediation import MediationError, Query, mediate, rewrite_with_rules
 
 
 # Source: CIHI, Keeping residents safe in long-term care.
 # https://www.cihi.ca/en/aging-with-dignity-using-data-to-strengthen-long-term-care-for-canadians/keeping-residents-safe-in-long-term-care
-DOCUMENTS = {
+PUBLISHED_EXCERPTS = {
     "CIHI-LTC-FALLS": (
         "CIHI reported that in 2024-2025, 17% of Canadian long-term care "
         "residents fell within 30 days before assessment."
@@ -31,8 +34,21 @@ DOCUMENTS = {
     ),
 }
 DEFAULT_COHERE_MODEL = "command-r-08-2024"
-COHERE_TIMEOUT_SECONDS = 60
 DEMO_QUESTION = "Hey, could you please tell me the 2024-2025 long-term care falls rate?"
+
+
+def load_documents() -> dict[str, str]:
+    if not CIHI_PATH.exists():
+        print("Source: bundled CIHI excerpts (project-root cihi.csv is absent).")
+        return PUBLISHED_EXCERPTS
+    print("Source: cihi.csv, Canada, fiscal year 2024–2025.")
+    rates = national_ltc_rates(CIHI_PATH)
+    documents = {}
+    for index, indicator in [("CIHI-LTC-FALLS", FALLS), ("CIHI-LTC-ANTIPSYCHOTICS", ANTIPSYCHOTICS)]:
+        rate = rates.get(indicator, {}).get(2024)
+        if rate is not None:
+            documents[index] = f"CIHI, Canada, 2024–2025: {indicator} (risk-adjusted rate), {rate}%."
+    return documents
 
 
 @dataclass(frozen=True)
@@ -54,15 +70,16 @@ class Sender(RoutedAgent):
 
 
 class Receiver(RoutedAgent):
-    def __init__(self, model_client: ChatCompletionClient | None):
+    def __init__(self, model_client: ChatCompletionClient | None, documents: dict[str, str]):
         super().__init__("Answers a query using the specified document.")
         self.model_client = model_client
+        self.documents = documents
 
     @message_handler
     async def on_query(self, message: Query, ctx: MessageContext) -> Reply:
         query = message
         print(f"receiver received from {ctx.sender.type}: {query}")
-        document = DOCUMENTS.get(query.index)
+        document = self.documents.get(query.index)
         if document is None:
             return Reply(f"Receiver could not find document {query.index!r}.")
         if query.max_words < 1:
@@ -91,9 +108,10 @@ class Receiver(RoutedAgent):
 
 
 class Mediator(RoutedAgent):
-    def __init__(self, model_client: ChatCompletionClient | None):
+    def __init__(self, model_client: ChatCompletionClient | None, indexes: tuple[str, ...]):
         super().__init__("Checks, rewrites, and verifies a query before forwarding it.")
         self.model_client = model_client
+        self.indexes = indexes
 
     @message_handler
     async def on_query(self, message: Query, ctx: MessageContext) -> Reply:
@@ -116,7 +134,7 @@ class Mediator(RoutedAgent):
 
         rewrite = rewrite_with_rules if self.model_client is None else rewrite_with_model
         try:
-            candidate = await mediate(query, DOCUMENTS, rewrite)
+            candidate = await mediate(query, self.indexes, rewrite)
         except MediationError as error:
             return Reply(f"Mediator blocked the query. {error}")
 
@@ -131,12 +149,16 @@ async def run_route(
     query: Query,
     receiver_client: ChatCompletionClient | None,
     rewrite_client: ChatCompletionClient | None,
+    documents: dict[str, str] | None = None,
 ) -> Reply:
+    if documents is None:
+        documents = load_documents()
+    indexes = tuple(documents)
     runtime = SingleThreadedAgentRuntime()
     next_agent = "receiver"
-    await Receiver.register(runtime, "receiver", lambda: Receiver(receiver_client))
+    await Receiver.register(runtime, "receiver", lambda: Receiver(receiver_client, documents))
     if route == "mediated":
-        await Mediator.register(runtime, "mediator", lambda: Mediator(rewrite_client))
+        await Mediator.register(runtime, "mediator", lambda: Mediator(rewrite_client, indexes))
         next_agent = "mediator"
     await Sender.register(runtime, "sender", lambda: Sender(AgentId(next_agent, "default")))
 
@@ -150,32 +172,21 @@ async def run_route(
 async def main(args: argparse.Namespace) -> None:
     client = None
     if args.live or args.rewrite == "model":
-        from autogen_ext.models.openai import OpenAIChatCompletionClient
+        if __package__:
+            from .cohere_client import make_client, read_key
+        else:
+            from cohere_client import make_client, read_key
 
         model = os.getenv("COHERE_MODEL", DEFAULT_COHERE_MODEL)
-        api_key = os.getenv("COHERE_API_KEY", "").strip()
-        if not api_key and sys.stdin.isatty():
-            api_key = getpass("Paste your Cohere API key and press Enter: ").strip()
-        if not api_key:
-            raise SystemExit("Set COHERE_API_KEY to use Cohere Command R.")
-
-        client = OpenAIChatCompletionClient(
-            model=model,
-            api_key=api_key,
-            base_url="https://api.cohere.ai/compatibility/v1",
-            model_info={
-                "family": "unknown",
-                "vision": False,
-                "function_calling": False,
-                "json_output": False,
-                "structured_output": False,
-            },
-            timeout=COHERE_TIMEOUT_SECONDS,
-            max_retries=0,
-        )
+        try:
+            api_key = read_key()
+        except ValueError as error:
+            raise SystemExit(str(error)) from None
+        client = make_client(api_key, model)
 
     timed_out = False
     try:
+        documents = load_documents()
         query = Query(args.question, args.index, args.max_words)
         routes = ("baseline", "mediated") if args.route == "both" else (args.route,)
         for route in routes:
@@ -186,6 +197,7 @@ async def main(args: argparse.Namespace) -> None:
                     query,
                     receiver_client=client if args.live else None,
                     rewrite_client=client if args.rewrite == "model" else None,
+                    documents=documents,
                 )
             except APITimeoutError:
                 timed_out = True

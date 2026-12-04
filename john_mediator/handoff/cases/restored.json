@@ -1,0 +1,61 @@
+{
+  "query": "Did care improve at Site A from September to October?",
+  "sources": [
+    {
+      "id": "S1",
+      "text": "Site A recorded an incident rate of 3% in September and 2% in October."
+    },
+    {
+      "id": "S2",
+      "text": "October\u2019s feed omitted night-shift incident reports."
+    },
+    {
+      "id": "C1",
+      "text": "Shift lead: The September and first October entries in the meeting pack came from the incident feed."
+    },
+    {
+      "id": "C2",
+      "text": "Chair: Keep the pack as originally circulated so we can identify which figures people were discussing."
+    },
+    {
+      "id": "C3",
+      "text": "Coordinator: A second site sent in a separate indicator. Its spreadsheet is for Site B."
+    },
+    {
+      "id": "C4",
+      "text": "Analyst: I will keep Site B on its own worksheet."
+    },
+    {
+      "id": "C5",
+      "text": "Shift lead: Can someone confirm whether the missing records will be included in the next export?"
+    },
+    {
+      "id": "C6",
+      "text": "Coordinator: That is still open as of this message. Once the replacement export arrives, I will send the recalculated rate."
+    },
+    {
+      "id": "M3",
+      "text": "Manager: Please check whether the preliminary October export can be reconciled before the next meeting."
+    },
+    {
+      "id": "M4",
+      "text": "Analyst: The reporting dashboard also contains a staff attendance measure."
+    },
+    {
+      "id": "M5",
+      "text": "Manager: Leave the attendance measure for a separate agenda item."
+    },
+    {
+      "id": "M6",
+      "text": "Analyst: The November report has not been prepared yet."
+    },
+    {
+      "id": "M7",
+      "text": "Manager: For this comparison, use the latest available version of the October incident rate."
+    },
+    {
+      "id": "S3",
+      "text": "Correction for Site A: the missing October night-shift reports were restored. The recalculated October incident rate is 3.5%, superseding the preliminary 2%."
+    }
+  ]
+}

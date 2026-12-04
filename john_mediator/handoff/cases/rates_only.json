@@ -1,0 +1,9 @@
+{
+  "query": "Did care improve at Site A from September to October?",
+  "sources": [
+    {
+      "id": "S1",
+      "text": "Site A recorded an incident rate of 3% in September and 2% in October."
+    }
+  ]
+}
