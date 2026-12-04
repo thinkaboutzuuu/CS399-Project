@@ -7,3 +7,4 @@ __pycache__/
 !.env.example
 /john_mediator/outputs/
 node_modules
+frontend/node_modules

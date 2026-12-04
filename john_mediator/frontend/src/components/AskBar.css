@@ -1,0 +1,47 @@
+.ask-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 40px;
+  flex-shrink: 0;
+  padding: 0 16px;
+  background: var(--white);
+  border: 1px solid var(--border);
+  border-radius: 9999px;
+}
+.ask-bar:focus-within { border-color: var(--dark-orange); }
+.ask-bar__input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  font-size: 16px;
+}
+.ask-bar__input::placeholder { color: var(--placeholder); }
+.ask-bar__submit { display: flex; }
+.ask-bar__submit:disabled { cursor: default; opacity: 0.4; }
+.ask-bar__context {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  background: var(--light-orange);
+  border: 1px solid var(--mid-orange);
+  border-radius: 9999px;
+  color: var(--dark-orange);
+  font-size: 13px;
+  white-space: nowrap;
+  animation: context-in 200ms ease-out;
+}
+.ask-bar__context button { line-height: 1; font-size: 16px; }
+@keyframes context-in {
+  from { opacity: 0; transform: scale(0.95); }
+}
+@media (max-width: 720px) {
+  .ask-bar { flex-wrap: wrap; height: auto; min-height: 40px; padding-block: 6px; border-radius: 20px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ask-bar__context { animation: none; }
+}

@@ -1,0 +1,8 @@
+.evidence__table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.evidence__table th,
+.evidence__table td { padding: 4px 8px 4px 0; text-align: left; font-weight: 400; }
+.evidence__table thead th { color: var(--mid-gray); font-weight: 500; }
+.evidence__table tbody tr { border-top: 1px solid var(--light-gray); }
+.evidence__source,
+.evidence__text { color: var(--dark-gray); font-size: 13px; white-space: pre-line; overflow-wrap: anywhere; }
+.evidence__empty { color: var(--mid-gray); font-size: 14px; }

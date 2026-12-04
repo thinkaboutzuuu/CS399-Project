@@ -1,0 +1,15 @@
+.area-chart { display: block; width: 100%; height: auto; flex-shrink: 0; }
+.area-chart__grid { stroke: var(--light-gray); stroke-width: 1; }
+.area-chart__label {
+  fill: var(--mid-gray);
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: -0.3px;
+}
+.area-chart__line {
+  fill: none;
+  stroke: var(--light-green);
+  stroke-width: 1;
+  stroke-dasharray: 2 2;
+}
+.area-chart__stop { stop-color: var(--light-green); }
