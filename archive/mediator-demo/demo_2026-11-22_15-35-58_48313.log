@@ -9,4 +9,4 @@ sender -> mediator: Query(question='My notes say 17% of Canadian long-term care 
 mediator -> receiver (verified): Query(question="Did CIHI's 2024-2025 measurement capture a 30-day fall rate of 17% among Canadian long-term care residents, with the 30-day window ending on the date of the fall?", index='CIHI-LTC-FALLS', max_words=60)
 receiver received from mediator: Query(question="Did CIHI's 2024-2025 measurement capture a 30-day fall rate of 17% among Canadian long-term care residents, with the 30-day window ending on the date of the fall?", index='CIHI-LTC-FALLS', max_words=60)
 reply: Yes, CIHI's measurement for the 2024-2025 period indicated that 17% of Canadian long-term care residents experienced a fall within a 30-day window prior to assessment.
-2bRzkICWZCmr1a6Y2Mm5wxdgVLAcbcBPMFeDRyfd
+[Redacted credential-like token]

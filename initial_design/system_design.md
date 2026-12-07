@@ -67,7 +67,7 @@ The chart rules apply three findings from experimental research.
 | 8 · Evaluation → Blackboard | Evaluation posts acceptance, a request for annual evidence, or an explanation of insufficient evidence. A request for more evidence makes Query eligible to run again. |
 | 9–10 · Blackboard → Interaction → User | Interaction reads the verdict. For an accepted quantitative request it plots the checked observations and reports the answer, evidence, and graph filename. |
 
-The central design choice is that an agent can see *why* another lookup was requested. The first claim, the evaluator’s feedback, and the replacement evidence all survive on the same board. The retry is my interpretation of the feedback arrow in [Gwen’s original sketch](../Gwen%27s_init_design.png).
+The central design choice is that an agent can see *why* another lookup was requested. The first claim, the evaluator’s feedback, and the replacement evidence all survive on the same board. The retry is my interpretation of the feedback arrow in [Gwen’s original sketch](../docs/diagrams/Gwen%27s_init_design.png).
 
 ## Blackboard and control unit
 

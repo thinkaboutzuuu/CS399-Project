@@ -1,24 +1,23 @@
 # LTC Dashboard frontend (React + Vite)
 
 ## Run it
-Requires a current Node.js LTS release.
+Requires a current Node.js LTS release. Run from the project root.
 
-    cd frontend
-    npm install
-    npm run assets   # downloads icons and avatar; links expire about 2026-12-07
-    npm run dev    # keep dashboard_server.py running in a second terminal
+    npm --prefix frontend ci
+    npm --prefix frontend run dev
+
+Keep `dashboard_server.py` running in a second terminal. The icons and avatar are bundled under `public/figma/`.
 
 Commit `public/figma/` after downloading. If the links have expired, export the
 icons from Figma using the file names in `scripts/download-assets.mjs`.
 
 ## Connect the Python model
-`dashboard_server.py` goes in the repository root, next to `initial_design/`.
-Run it from the root, using the virtual environment where
-`initial_design/requirements.txt` is installed:
+`dashboard_server.py` is in the project root, next to `frontend/` and `initial_design/`.
+Run it from the root after setting up the [Python environment](../README.md#run-the-dashboard).
 
-    python dashboard_server.py            # uses Cohere if COHERE_API_KEY is set
-    python dashboard_server.py --offline  # never uses a model
-    python dashboard_server.py --live     # requires COHERE_API_KEY
+    initial_design/.venv/bin/python dashboard_server.py
+    initial_design/.venv/bin/python dashboard_server.py --offline
+    initial_design/.venv/bin/python dashboard_server.py --live
 
 Set `COHERE_API_KEY` in that terminal first. Never put the key in React.
 It reads `cihi.csv` from the root when present, otherwise the small
