@@ -59,7 +59,7 @@ async def ask(query, sources, client):
 
 ## Use rows from cihi.csv
 
-Add one `--cihi 'COLUMN=VALUE'` argument per filter. For example, this sends the national falls record for one fiscal year to the handoff reviewers.
+The handoff reads `data/cihi.csv`. Add one `--cihi 'COLUMN=VALUE'` argument per filter. For example, this sends the national falls record for one fiscal year to the handoff reviewers.
 
 ```sh
 ./john_mediator/run.sh --query 'What was the Canadian long-term care falls rate in 2024–2025?' \

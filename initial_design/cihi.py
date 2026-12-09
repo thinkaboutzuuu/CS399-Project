@@ -7,7 +7,9 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from sys import intern
 
-CIHI_PATH = Path(__file__).resolve().parent.parent / "cihi.csv"
+DATA_DIR = Path(__file__).resolve().parents[1] / "data"
+CIHI_PATH = DATA_DIR / "cihi.csv"
+SAMPLE_PATH = DATA_DIR / "synthetic_rates.csv"
 FALLS = "Falls in the Last 30 Days in Long-Term Care"
 ANTIPSYCHOTICS = "Potentially Inappropriate Use of Antipsychotics in Long-Term Care"
 LTC_FILTERS = {
@@ -20,6 +22,10 @@ LTC_FILTERS = {
 }
 NATIONAL_LTC_FILTERS = {"Place or organization": "Canada", "Reporting level": "National", **LTC_FILTERS}
 METRIC_NAMES = {FALLS: "falls rate", ANTIPSYCHOTICS: "antipsychotic use rate"}
+
+
+def default_data_path() -> Path:
+    return CIHI_PATH if CIHI_PATH.exists() else SAMPLE_PATH
 
 
 @dataclass(frozen=True)

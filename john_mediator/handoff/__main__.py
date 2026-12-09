@@ -50,7 +50,7 @@ async def main():
                         help="Display a saved handoff, defaulting to the latest run.")
     parser.add_argument("--max-revisions", type=int, default=2)
     parser.add_argument("--cihi", action="append", metavar="COLUMN=VALUE", default=[],
-                        help="Attach rows from the root cihi.csv. Repeat to combine exact column filters.")
+                        help="Attach rows from data/cihi.csv. Repeat to combine exact column filters.")
     args = parser.parse_args()
     if args.max_revisions < 0:
         parser.error("--max-revisions must be nonnegative")

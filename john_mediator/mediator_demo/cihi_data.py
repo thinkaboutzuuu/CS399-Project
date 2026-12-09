@@ -1,4 +1,4 @@
-"""Read selected observations from the project-root CIHI export."""
+"""Read selected observations from the CIHI export in data/."""
 import csv
 import re
 from collections.abc import Iterator, Mapping
@@ -6,7 +6,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 
-CIHI_PATH = Path(__file__).resolve().parents[2] / "cihi.csv"
+CIHI_PATH = Path(__file__).resolve().parents[2] / "data" / "cihi.csv"
 FALLS = "Falls in the Last 30 Days in Long-Term Care"
 ANTIPSYCHOTICS = "Potentially Inappropriate Use of Antipsychotics in Long-Term Care"
 NATIONAL_LTC_FILTERS = {

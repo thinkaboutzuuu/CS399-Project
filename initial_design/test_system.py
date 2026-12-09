@@ -19,7 +19,7 @@ from PIL import Image
 
 from .agents import Answer, Evidence, Feedback, run
 from .charts import _plot
-from .cihi import FALLS, NATIONAL_LTC_FILTERS
+from .cihi import FALLS, NATIONAL_LTC_FILTERS, SAMPLE_PATH
 from .family import Definition, ExplanationRequest, IMPROVED_FUNCTION, WORSENED_FUNCTION
 from .trends import Query, RateTable, evaluate
 
@@ -39,7 +39,7 @@ class BlackboardTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.graph_dir = Path(self.enterContext(tempfile.TemporaryDirectory())) / "graphs"
         self.ask = partial(run, graph_dir=self.graph_dir)
-        self.table = RateTable(Path(__file__).with_name("synthetic_rates.csv"))
+        self.table = RateTable(SAMPLE_PATH)
         self.question = "Show the falls rate trend from 2021 to 2024."
 
     def scoped_export(self):
@@ -384,7 +384,9 @@ class BlackboardTests(unittest.IsolatedAsyncioTestCase):
                 shutil.copy2(module, folder)
             (folder / ".venv").symlink_to(sys.prefix, target_is_directory=True)
             row = {**NATIONAL_LTC_FILTERS, "Indicator": FALLS, "Time frame": "", "Metric value": ""}
-            with (Path(root) / "cihi.csv").open("w", newline="") as stream:
+            data_dir = Path(root) / "data"
+            data_dir.mkdir()
+            with (data_dir / "cihi.csv").open("w", newline="") as stream:
                 writer = csv.DictWriter(stream, fieldnames=row)
                 writer.writeheader()
                 for year, rate in enumerate(["15.0", "16.5", "15.3", "16.0"], 2021):

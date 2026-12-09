@@ -6,6 +6,9 @@ __pycache__/
 .env.*
 !.env.example
 /cihi.csv
+/data/cihi.csv
+/data/cihi_by_province.xlsx
+/data/cihi_ltc_by_province.xlsx
 /john_mediator/outputs/
 node_modules
 frontend/node_modules

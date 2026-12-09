@@ -77,6 +77,6 @@ The JSON has the full record. `original` contains the question and sources, `att
 ./john_mediator/run_demo.sh
 ```
 
-This separate program asks for the Canadian long-term-care falls rate and compares a direct route with a mediated route. The default run needs no key after setup. With the project-root `cihi.csv`, both replies report the export's national risk-adjusted rate for 2024–2025 (16.5% in the supplied file). The program prints the active source. Its output goes into the same folder under `demo_*.log`.
+This separate program asks for the Canadian long-term-care falls rate and compares a direct route with a mediated route. The default run needs no key after setup. With `data/cihi.csv`, both replies report the export's national risk-adjusted rate for 2024–2025 (16.5% in the supplied file). The program prints the active source. Its output goes into the same folder under `demo_*.log`.
 
 For your own questions, you can [select CIHI rows](README.md#use-rows-from-cihicsv) or [send your own source text](README.md#send-your-own-prompt). For a question alone, use `./john_mediator/run.sh --query 'Your question here'`.

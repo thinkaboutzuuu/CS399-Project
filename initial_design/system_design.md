@@ -1,6 +1,6 @@
 # Blackboard agents for CIHI questions
 
-A user gives three Microsoft AutoGen Core agents a question. They share findings on a public blackboard and can return a sourced explanation, a quantitative answer with a chart, or a focused question about a missing detail. Their default source is the project-root `cihi.csv`. The bundled `synthetic_rates.csv` provides a small example on checkouts without the export.
+A user gives three Microsoft AutoGen Core agents a question. They share findings on a public blackboard and can return a sourced explanation, a quantitative answer with a chart, or a focused question about a missing detail. Their default source is the `data/cihi.csv`. The bundled `data/synthetic_rates.csv` provides a small example on checkouts without the export.
 
 With CIHI data, the agents can also explain a long-term care indicator to a family. For example, “Residents seem weaker. How do I explain our worsened number?” selects physical functioning as a possible match. The Query Agent retrieves the published indicator definition, Evaluation checks that it matches the requested measure, and Interaction drafts wording the user can say to the family. The answer identifies a match inferred from everyday wording and cites the CIHI definition. It explains what a group's rate can say and directs individual questions to the resident's own assessments. An unspecified “worsened” score can refer to several measures and prompts a clarification. These explanations run locally and require no API key.
 
@@ -12,7 +12,7 @@ From `Project/initial_design`, save one question in `query.in`, then run
 ./run.sh
 ```
 
-The launcher reads `../cihi.csv`, prints the answer, and saves the same text in `query.out`. An accepted quantitative answer ends with one `Graph:` line. Open that PNG under `graphs/`. Family explanations, clarification requests, and insufficient-evidence results use text only. Use `./run.sh --trace` to see the agents' decisions and tool calls.
+The launcher uses the default dataset, prints the answer, and saves the same text in `query.out`. An accepted quantitative answer ends with one `Graph:` line. Open that PNG under `graphs/`. Family explanations, clarification requests, and insufficient-evidence results use text only. Use `./run.sh --trace` to see the agents' decisions and tool calls.
 
 For a fresh checkout, set up the local Python environment once from this directory.
 
@@ -81,7 +81,7 @@ The scheduling decision follows the linked implementation’s use of the current
 
 `trends.py` treats a **net change** as the end rate minus the start rate, in percentage points. A **trend** also asks about the path between them. For a trend, the evaluator requires one observation for every requested year, including both endpoints. It checks the posted difference and annual pattern against those observations. Rates use decimal arithmetic. Direction is descriptive and comes from consecutive annual changes. It carries no implication of statistical significance or causation.
 
-With `--data initial_design/synthetic_rates.csv`, the endpoints are 18.0% and 15.0%. They support a net decrease of 3.0 percentage points. Evaluation requests annual evidence, and Query posts 18.0%, 16.5%, 17.0%, and 15.0%. The rise in 2023 explains the accepted description **changed direction**. For a net-change request, those interior years are unnecessary. For a two-year trend spanning consecutive years, the endpoints already give full annual coverage.
+With `--data data/synthetic_rates.csv` from the project root, the endpoints are 18.0% and 15.0%. They support a net decrease of 3.0 percentage points. Evaluation requests annual evidence, and Query posts 18.0%, 16.5%, 17.0%, and 15.0%. The rise in 2023 explains the accepted description **changed direction**. For a net-change request, those interior years are unnecessary. For a two-year trend spanning consecutive years, the endpoints already give full annual coverage.
 
 A missing endpoint ends the run as `insufficient`. A missing interior year discovered on the full read also returns `insufficient`. With a one-lookup budget the system reports when it could only check the endpoints. It never fills gaps by interpolation.
 

@@ -39,7 +39,7 @@ DEMO_QUESTION = "Hey, could you please tell me the 2024-2025 long-term care fall
 
 def load_documents() -> dict[str, str]:
     if not CIHI_PATH.exists():
-        print("Source: bundled CIHI excerpts (project-root cihi.csv is absent).")
+        print("Source: bundled CIHI excerpts (data/cihi.csv is absent).")
         return PUBLISHED_EXCERPTS
     print("Source: cihi.csv, Canada, fiscal year 2024–2025.")
     rates = national_ltc_rates(CIHI_PATH)

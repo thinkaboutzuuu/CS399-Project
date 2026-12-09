@@ -11,6 +11,6 @@ fi
 output=$(mktemp ./query.out.XXXXXX)
 trap 'rm -f "$output"' EXIT
 PYTHONPATH="..${PYTHONPATH:+:$PYTHONPATH}" .venv/bin/python -m initial_design \
-    --input query.in --data ../cihi.csv "$@" > "$output"
+    --input query.in "$@" > "$output"
 cat "$output"
 mv "$output" query.out

@@ -22,10 +22,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from statistics import StatisticsError, correlation
 
-from initial_design import trends
 from initial_design.agents import Answer, run
 from initial_design.charts import DEFAULT_GRAPH_DIR
-from initial_design.cihi import CIHI_PATH
+from initial_design.cihi import default_data_path
 from initial_design.trends import Evidence, Query, RateTable
 
 HOST = "127.0.0.1"
@@ -36,11 +35,6 @@ run_lock = threading.Lock()  # one question at a time
 GRAPH_NAME = re.compile(r"[A-Za-z0-9._-]{1,200}\.png")
 EVIDENCE_PREFIXES = ("Evidence:", "Paired evidence", "Source:")
 LIVE_EVIDENCE_MARK = "\n\nSupporting evidence\n"
-
-
-def default_data_path() -> Path:
-    # Same default as initial_design/__main__.py
-    return CIHI_PATH if CIHI_PATH.exists() else Path(trends.__file__).with_name("synthetic_rates.csv")
 
 
 def build_client(key: str):
@@ -279,7 +273,7 @@ def main():
 
     print(f"Data: {args.data}", flush=True)
     if args.data.name == "synthetic_rates.csv":
-        print("      (small sample; put cihi.csv in the project root for the real data)", flush=True)
+        print("      (small sample; put the real export at data/cihi.csv)", flush=True)
     print(f"Mode: {'Cohere ' + os.getenv('COHERE_MODEL', DEFAULT_MODEL) if key else 'offline, no model'}", flush=True)
     print(f"API listening on http://{HOST}:{args.port}", flush=True)
     ThreadingHTTPServer((HOST, args.port), make_handler(args, table, key)).serve_forever()

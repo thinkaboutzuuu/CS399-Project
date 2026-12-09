@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .agents import Answer, run
 from .charts import DEFAULT_GRAPH_DIR
-from .cihi import CIHI_PATH
+from .cihi import default_data_path
 from .trends import RateTable
 
 
@@ -19,9 +19,8 @@ async def main() -> None:
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("question", nargs="?", help="Question to ask the agents.")
     inputs.add_argument("--input", type=Path, help="Read one question from a UTF-8 text file.")
-    parser.add_argument("--data", type=Path,
-                        default=CIHI_PATH if CIHI_PATH.exists() else Path(__file__).with_name("synthetic_rates.csv"),
-                        help="CIHI export or metric,year,rate CSV. Defaults to the root cihi.csv when present.")
+    parser.add_argument("--data", type=Path, default=default_data_path(),
+                        help="CIHI export or metric,year,rate CSV. Defaults to data/cihi.csv when present.")
     parser.add_argument("--max-queries", type=int, help="Maximum source reads (default 8 with a model, 2 offline).")
     parser.add_argument("--trace", action="store_true", help="Print each public blackboard post.")
     parser.add_argument("--graph-dir", type=Path, default=DEFAULT_GRAPH_DIR,

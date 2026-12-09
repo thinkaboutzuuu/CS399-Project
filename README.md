@@ -5,11 +5,12 @@
 - [`frontend/`](frontend/README.md) contains the React dashboard. It calls `dashboard_server.py` in the project root.
 - [`initial_design/`](initial_design/system_design.md) contains the blackboard agents, CIHI analysis, and chart generation used by the dashboard.
 - [`john_mediator/`](john_mediator/START_HERE.md) contains the mediator and Site A handoff prototypes.
+- [`data/`](data/) contains the two long-term care comparison workbooks and the bundled sample. See the [CIHI data notes](docs/cihi-data-notes.md) for the workbook layouts and coverage findings.
 - [`docs/diagrams/`](docs/diagrams/) contains the design diagrams. [`archive/mediator-demo/`](archive/mediator-demo/) contains the early demo log. The original `initial_test/` code moved to `john_mediator/`.
 
 ## Run the dashboard
 
-Keep your local `cihi.csv` in the project root. Install the Python and frontend dependencies from the root if you have not already done so.
+Put the local export at `data/cihi.csv`. The dashboard loads `data/synthetic_rates.csv` if the export is absent. Install the Python and frontend dependencies from the root if you have not already done so.
 
 ```bash
 python3.12 -m venv initial_design/.venv
@@ -51,7 +52,7 @@ The launcher creates a virtual environment, installs dependencies on the first r
 
 ## Query the local CIHI export from the terminal
 
-With `cihi.csv` in the project root, the blackboard agents can look up published long-term care rates. Put a question in `initial_design/query.in` and run the following from the project root.
+With `data/cihi.csv` in place, the blackboard agents can look up published long-term care rates. Put a question in `initial_design/query.in` and run the following from the project root.
 
 ```sh
 ./initial_design/run.sh --trace
