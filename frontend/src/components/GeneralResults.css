@@ -22,3 +22,6 @@
 .general-results__summary { font-size: 18px; font-weight: 500; letter-spacing: -0.3px; white-space: pre-line; }
 .general-results__note { white-space: pre-line; }
 .general-results__body a { color: var(--dark-orange); }
+.general-results__timer { margin-inline-start: 12px; color: var(--dark-gray); font-size: 14px; font-variant-numeric: tabular-nums; }
+.general-results__activity { display: grid; gap: 8px; padding-inline-start: 20px; }
+.general-results__activity strong { text-transform: capitalize; }

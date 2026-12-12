@@ -21,6 +21,8 @@
 .ask-bar__input::placeholder { color: var(--placeholder); }
 .ask-bar__submit { display: flex; }
 .ask-bar__submit:disabled { cursor: default; opacity: 0.4; }
+.ask-bar__stop { padding: 4px 12px; border-radius: 12px; background: var(--light-orange); color: var(--dark-orange); }
+.ask-bar__stop:disabled { cursor: default; opacity: 0.6; }
 .ask-bar__context {
   display: flex;
   flex-shrink: 0;

@@ -6,3 +6,4 @@
 .evidence__source,
 .evidence__text { color: var(--dark-gray); font-size: 13px; white-space: pre-line; overflow-wrap: anywhere; }
 .evidence__empty { color: var(--mid-gray); font-size: 14px; }
+.evidence__detail { display: block; margin-top: 3px; color: var(--dark-gray); }

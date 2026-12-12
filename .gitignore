@@ -10,5 +10,6 @@ __pycache__/
 /data/cihi_by_province.xlsx
 /data/cihi_ltc_by_province.xlsx
 /john_mediator/outputs/
+/outputs/ltc-comparison/
 node_modules
 frontend/node_modules

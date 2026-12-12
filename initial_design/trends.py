@@ -2,13 +2,14 @@
 import csv
 import re
 from collections.abc import Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from statistics import StatisticsError, correlation
 from typing import Literal
 
-from .cihi import ANTIPSYCHOTICS, FALLS, Place, Places, Series, read_ltc_rates
+from .cihi import ANTIPSYCHOTICS, FALLS, Place, Places, Series, read_ltc_rates, read_ltc_workbook
 
 
 @dataclass(frozen=True)
@@ -44,6 +45,7 @@ class Evidence:
     annual_pattern: str | None
     source: str | None = None
     other_source: str | None = None
+    benchmark_note: str = ""
 
 
 class RateTable:
@@ -52,19 +54,22 @@ class RateTable:
         self.filename = path.name
         self.series: Series = {}
         self.locations: dict[Place, Series] = {}
+        self.comparisons: dict[tuple[Place, str, int], str] = {}
         self.titles: dict[str, str] = {}
         self.places = Places(())
+        self.workbook_rows = None
+        if path.suffix.lower() == ".xlsx":
+            self.columns, self.workbook_rows = read_ltc_workbook(path)
+            self._index_cihi(self.workbook_rows, facility_workbook=True)
+            return
         with path.open(encoding="utf-8-sig", newline="") as stream:
             records = csv.reader(stream)
             self.columns = next(records, [])
             if "Indicator" in self.columns:
-                self.locations, self.titles = read_ltc_rates(records, self.columns, path)
-                self.places = Places(self.locations)
-                if self.places.national:
-                    self.series = self.locations[self.places.national]
+                self._index_cihi(records)
                 return
             if self.columns != ["metric", "year", "rate"]:
-                raise ValueError("Supply a CIHI export or a CSV with the header metric,year,rate.")
+                raise ValueError("Supply a CIHI workbook or export, or a CSV with the header metric,year,rate.")
             rows = csv.DictReader(stream, fieldnames=self.columns)
             for row in rows:
                 try:
@@ -82,6 +87,23 @@ class RateTable:
                 series[year] = rate
         if not self.series:
             raise ValueError("The CSV needs at least one observation.")
+
+    def _index_cihi(self, rows, *, facility_workbook=False):
+        self.locations, self.titles, self.comparisons = read_ltc_rates(
+            rows, self.columns, self.path, facility_workbook=facility_workbook)
+        self.places = Places(self.locations)
+        if self.places.national:
+            self.series = self.locations[self.places.national]
+
+    @contextmanager
+    def open_rows(self):
+        if self.workbook_rows is not None:
+            yield iter(self.workbook_rows)
+        else:
+            with self.path.open(encoding="utf-8-sig", newline="") as stream:
+                rows = csv.reader(stream)
+                next(rows)
+                yield rows
 
     def coverage(self, place: Place | None) -> dict[str, tuple[int, int]]:
         series = self.locations[place] if place else self.series
@@ -113,8 +135,25 @@ class RateTable:
             if location:
                 return f"CIHI ({self.filename}), {location.name} ({location.level}), {self.titles[metric]}, risk-adjusted rate by fiscal year"
             return self.filename
+        benchmark_note = ""
+        national = self.places.national
+        if query.kind == "comparison" and query.other_place and national in (place, query.other_place) and points:
+            local = query.other_place if place == national else place
+            point = points[-1]
+            classification = self.comparisons.get((local, query.metric, point.year))
+            if classification:
+                benchmark_note = f"CIHI lists {local.name} as “{classification}” against Canada in {point.period}."
+                if query.metric == "experiencing worsened pain in long-term care":
+                    verdict = {"below average performance": "statistically worse",
+                               "above average performance": "statistically better",
+                               "same as average performance": "not statistically different"}.get(classification.casefold())
+                    if verdict:
+                        benchmark_note += f" CIHI interprets that category as {verdict}."
+            else:
+                benchmark_note = f"The export has no CIHI performance classification for {local.name} in {point.period}. The rate gap alone cannot establish statistical significance."
         return Evidence(scope, points, change, pattern, source(query.metric, place),
-                        source(query.other_metric, query.other_place or place) if query.other_metric else None)
+                        source(query.other_metric, query.other_place or place) if query.other_metric else None,
+                        benchmark_note)
 
 
 def make_query(metric: str, start: int | None, end: int | None, kind: str, metrics: tuple[str, ...],
@@ -234,10 +273,13 @@ def annual_pattern(points: tuple[Observation, ...]) -> str:
 
 def evaluate(query: Query, evidence: Evidence, can_retry: bool) -> Feedback:
     points = evidence.points
+    def period(year: int) -> str:
+        return f"{year}–{year + 1}" if query.place else str(year)
+
     if query.kind == "proportion":
         if evidence.scope == "single" and len(points) == 1 and points[0].year == query.start:
             return Feedback("accept", "The cited percentage covers the requested year.")
-        return Feedback("insufficient", "No single reported percentage covers the requested year.")
+        return Feedback("insufficient", f"No reported percentage was found for {period(query.start)}.")
     if query.kind in ("relationship", "comparison", "variation"):
         if (evidence.scope != "annual"
                 or tuple(p.year for p in points) != tuple(range(query.start, query.end + 1))):
@@ -246,7 +288,11 @@ def evaluate(query: Query, evidence: Evidence, can_retry: bool) -> Feedback:
             return Feedback("insufficient", "A year is missing its second metric.")
         return Feedback("accept", "The observations cover the interval and share the requested years.")
     if not points or points[0].year != query.start or points[-1].year != query.end:
-        return Feedback("insufficient", "The data is missing a requested endpoint.")
+        reported = {point.year for point in points}
+        missing = [period(year) for year in dict.fromkeys((query.start, query.end)) if year not in reported]
+        if missing:
+            return Feedback("insufficient", f"No rate was reported for {' or '.join(missing)}, so I can’t calculate the requested change.")
+        return Feedback("insufficient", "The observations do not span the requested interval in chronological order.")
     if evidence.change != points[-1].rate - points[0].rate:
         return Feedback("insufficient", "The reported change disagrees with the cited rates.")
     if query.kind == "trend" and tuple(p.year for p in points) != tuple(range(query.start, query.end + 1)):
@@ -262,7 +308,8 @@ def evaluate(query: Query, evidence: Evidence, can_retry: bool) -> Feedback:
 
 def render(query: Query, evidence: Evidence) -> str:
     points = evidence.points
-    interval = (f"{points[0].period} to {points[-1].period}" if points[0].period
+    interval = (str(points[0].period or points[0].year) if len(points) == 1 else
+                f"{points[0].period} to {points[-1].period}" if points[0].period
                 else f"{query.start}–{query.end}")
     location = f"{query.place.name} — " if query.place and not query.other_place else ""
     if query.kind in ("relationship", "comparison"):
@@ -286,7 +333,8 @@ def render(query: Query, evidence: Evidence) -> str:
             summary += "Only two annual pairs are available to describe the association."
         observed = ", ".join(f"{p.period or p.year} ({p.rate}%, {p.other_rate}%)" for p in points)
         sources = "\n".join(dict.fromkeys(s for s in (evidence.source, evidence.other_source) if s))
-        return f"{location}{summary}\nPaired evidence ({labels[0]}, {labels[1]}): {observed}\nSource: {sources}"
+        note = f"\n{evidence.benchmark_note}" if evidence.benchmark_note else ""
+        return f"{location}{summary}{note}\nPaired evidence ({labels[0]}, {labels[1]}): {observed}\nSource: {sources}"
     if query.kind == "proportion":
         summary = f"{query.metric.capitalize()} was {points[0].rate}% in {points[0].period or query.start}."
     elif query.kind == "variation":

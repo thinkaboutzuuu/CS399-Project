@@ -1,31 +1,88 @@
 """Index the published CIHI rates at their original reporting levels."""
-import csv
 import re
-import unicodedata
+from argparse import ArgumentParser
 from dataclasses import dataclass
+from datetime import datetime, time
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from sys import intern
+from zipfile import BadZipFile
+
+from .name_search import NameSearch, words
 
 DATA_DIR = Path(__file__).resolve().parents[1] / "data"
-CIHI_PATH = DATA_DIR / "cihi.csv"
 SAMPLE_PATH = DATA_DIR / "synthetic_rates.csv"
+LTC_DATASETS = {
+    "with-hl": DATA_DIR / "cihi_ltc_with_hl.xlsx",
+    "without-hl": DATA_DIR / "cihi_ltc_without_hl.xlsx",
+}
+COMPARISON_DIR = DATA_DIR.parent / "outputs" / "ltc-comparison"
 FALLS = "Falls in the Last 30 Days in Long-Term Care"
 ANTIPSYCHOTICS = "Potentially Inappropriate Use of Antipsychotics in Long-Term Care"
 LTC_FILTERS = {
     "Measure type": "Indicator", "Main metric": "Yes", "Metric": "Risk-adjusted rate",
     "Unit of measure": "Percent", "Time scale": "Fiscal year",
-    "Indicator segment": "Not applicable", "Segment value": "Not applicable",
-    "Breakdowns": "Not applicable", "Breakdown value": "Not applicable",
-    "Level 2 breakdown": "Not applicable", "Level 2 breakdown value": "Not applicable",
-    "Level 3 breakdown": "Not applicable", "Level 3 breakdown value": "Not applicable",
 }
-NATIONAL_LTC_FILTERS = {"Place or organization": "Canada", "Reporting level": "National", **LTC_FILTERS}
+BREAKDOWN_FILTERS = dict.fromkeys((
+    "Indicator segment", "Segment value", "Breakdowns", "Breakdown value",
+    "Level 2 breakdown", "Level 2 breakdown value", "Level 3 breakdown", "Level 3 breakdown value",
+), "Not applicable")
+NATIONAL_LTC_FILTERS = {
+    "Place or organization": "Canada", "Reporting level": "National", **LTC_FILTERS, **BREAKDOWN_FILTERS,
+}
 METRIC_NAMES = {FALLS: "falls rate", ANTIPSYCHOTICS: "antipsychotic use rate"}
 
 
 def default_data_path() -> Path:
-    return CIHI_PATH if CIHI_PATH.exists() else SAMPLE_PATH
+    baseline = LTC_DATASETS["with-hl"]
+    return baseline if baseline.exists() else SAMPLE_PATH
+
+
+def add_data_arguments(parser: ArgumentParser) -> None:
+    inputs = parser.add_mutually_exclusive_group()
+    inputs.add_argument("--dataset", choices=LTC_DATASETS, help="Use one of the two LTC comparison workbooks.")
+    inputs.add_argument("--data", type=Path, help="Use a custom CIHI workbook or CSV, or a metric,year,rate CSV.")
+
+
+def read_ltc_workbook(path: Path) -> tuple[list[str], list[tuple[str, ...]]]:
+    """Read the headers and records from the province tabs of an LTC workbook."""
+    from openpyxl import load_workbook
+    from openpyxl.utils.exceptions import InvalidFileException
+
+    try:
+        workbook = load_workbook(path, read_only=True, data_only=True)
+    except (BadZipFile, InvalidFileException, KeyError) as error:
+        raise ValueError(f"{path.name} is not a readable Excel workbook.") from error
+    header = []
+    records = []
+    try:
+        for sheet in workbook.worksheets:
+            if sheet.title == "Overview":
+                continue
+            heading = sheet.iter_rows(min_row=6, max_row=6, min_col=2, values_only=True)
+            labels = list(next(heading, ()))
+            heading.close()
+            if not labels or any(not isinstance(label, str) or not label for label in labels):
+                raise ValueError(f"Expected CIHI column names on row 6 of {path.name}, sheet {sheet.title}.")
+            if not header:
+                header = labels
+            if labels != header:
+                raise ValueError(f"Column names differ in {path.name}, sheet {sheet.title}.")
+            rows = sheet.iter_rows(min_row=7, min_col=2, max_col=len(header) + 1, values_only=True)
+            records.extend(tuple(workbook_text(value) for value in row) for row in rows)
+    finally:
+        workbook.close()
+    if not records:
+        raise ValueError(f"{path.name} needs at least one CIHI observation.")
+    return header, records
+
+
+def workbook_text(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, datetime) and value.time() == time():
+        return value.date().isoformat()
+    return intern(str(value))
 
 
 @dataclass(frozen=True)
@@ -38,23 +95,28 @@ class Place:
 Series = dict[str, dict[int, Decimal]]
 
 
-def read_ltc_rates(rows, header: list[str], path: Path) -> tuple[dict[Place, Series], dict[str, str]]:
+def read_ltc_rates(rows, header: list[str], path: Path, *, facility_workbook: bool = False):
     columns = {name: i for i, name in enumerate(header)}
-    missing = {"Indicator", "Time frame", "Metric value", *NATIONAL_LTC_FILTERS}.difference(columns)
+    filters = LTC_FILTERS | BREAKDOWN_FILTERS
+    required = {"Indicator", "Time frame", "Metric value", "Place or organization", "Reporting level", *LTC_FILTERS}
+    required.update({"Province/territory"} if facility_workbook else BREAKDOWN_FILTERS)
+    missing = required.difference(columns)
     if missing:
         raise ValueError(f"{path.name} is missing CIHI columns: {', '.join(sorted(missing))}.")
     locations: dict[Place, Series] = {}
     titles: dict[str, str] = {}
-    filters = [(columns[name], value) for name, value in LTC_FILTERS.items()]
+    comparisons: dict[tuple[Place, str, int], str] = {}
+    comparison_column = columns.get("Performance comparison")
+    active_filters = [(columns[name], value) for name, value in filters.items() if name in columns]
     seen = {}
     levels = {"National", "Province/territory", "Health region", "Corporation", "Facility"}
-    for row in rows:
+    for record, row in enumerate(rows, 1):
         if len(row) != len(header):
-            raise ValueError(f"Unexpected column count in {path.name} on line {rows.line_num}.")
+            raise ValueError(f"Unexpected column count in {path.name}, record {record}.")
         indicator = row[columns["Indicator"]]
         if "long-term care" not in indicator.casefold():
             continue
-        if any(row[i] != value for i, value in filters):
+        if any(row[i] != value for i, value in active_filters):
             continue
         level, name = row[columns["Reporting level"]], row[columns["Place or organization"]]
         if level not in levels or (level == "National" and name != "Canada"):
@@ -64,7 +126,7 @@ def read_ltc_rates(rows, header: list[str], path: Path) -> tuple[dict[Place, Ser
         period = row[columns["Time frame"]]
         years = re.fullmatch(r"(\d{4})[–-](\d{4})", period)
         if not years or int(years[2]) != int(years[1]) + 1:
-            raise ValueError(f"Invalid fiscal year {period!r} in {path.name} on line {rows.line_num}.")
+            raise ValueError(f"Invalid fiscal year {period!r} in {path.name}, record {record}.")
         year = int(years[1])
         metric = METRIC_NAMES.get(indicator, indicator.casefold())
         key = (place, metric, year)
@@ -82,16 +144,13 @@ def read_ltc_rates(rows, header: list[str], path: Path) -> tuple[dict[Place, Ser
         try:
             rate = Decimal(raw)
         except InvalidOperation:
-            raise ValueError(f"Invalid percentage {raw!r} in {path.name} on line {rows.line_num}.") from None
+            raise ValueError(f"Invalid percentage {raw!r} in {path.name}, record {record}.") from None
         if not rate.is_finite() or not 0 <= rate <= 100:
-            raise ValueError(f"Invalid percentage {raw!r} in {path.name} on line {rows.line_num}.")
+            raise ValueError(f"Invalid percentage {raw!r} in {path.name}, record {record}.")
         rates[year] = rate
-    return locations, titles
-
-
-def words(value: str) -> str:
-    plain = unicodedata.normalize("NFKD", value.casefold())
-    return " ".join(re.findall(r"[a-z0-9]+", "".join(c for c in plain if not unicodedata.combining(c))))
+        if comparison_column is not None and row[comparison_column].strip():
+            comparisons[key] = row[comparison_column].strip()
+    return locations, titles, comparisons
 
 
 PROVINCES = {
@@ -113,9 +172,11 @@ class Places:
             if place.level == "Facility" and " — " in base:
                 aliases.add(base.rsplit(" — ", 1)[1])
             if place.level == "National":
-                aliases.update(("national", "nationally", "nationwide", "Canadian", "Canada-wide"))
+                aliases.update(("national", "nationally", "nationwide", "Canadian", "Canada-wide",
+                                "national average", "national rate", "national benchmark", "Canadian average"))
             for alias in aliases:
                 self.aliases.setdefault(words(alias), set()).add(place)
+        self.search = NameSearch(self.aliases, min_letters=6)
 
     def match(self, question: str) -> list[Place]:
         """Find published place names, allowing an enclosing province to qualify a facility."""

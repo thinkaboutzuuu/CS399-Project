@@ -1,11 +1,6 @@
 import Widget from './Widget.jsx';
 import './GeneralResults.css';
 
-const STATUS_NOTES = {
-  clarify: 'More detail is needed to answer this.',
-  insufficient: 'The data could not support a full answer.',
-};
-
 // Turns https links in the text into clickable links
 function withLinks(text) {
   return text.split(/(https:\/\/[^\s]+)/).map((part, i) => {
@@ -22,34 +17,46 @@ function withLinks(text) {
   });
 }
 
-export default function GeneralResults({ pending, error, result, selected, onSelect }) {
+export default function GeneralResults({ pending, stopping, activity = [], elapsed = 0, notice,
+  error, result, selected, onSelect }) {
   const view = pending ? 'pending' : error ? 'error' : result ? 'result' : 'idle';
   let content;
   if (pending) {
-    content = <p>Getting an answer…</p>;
+    const timer = `${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, '0')}`;
+    content = (
+      <>
+        <p className="general-results__summary">
+          {stopping ? 'Stopping response…' : 'Working on your question'}
+          <span className="general-results__timer" aria-hidden="true">{timer}</span>
+        </p>
+        <ul className="general-results__activity">
+          {activity.map(({ agent, message }, index) => (
+            <li key={index}>{agent && <strong>{agent} </strong>}{message}</li>
+          ))}
+        </ul>
+      </>
+    );
   } else if (error) {
     content = <p className="general-results__error">{error}</p>;
   } else if (result) {
     content = (
       <>
+        {notice && <p className="general-results__note">{notice}</p>}
         <p className="general-results__question">You asked: {result.question}</p>
         <p className="general-results__summary">{withLinks(result.summary)}</p>
         {result.notes.map((note) => (
           <p key={note} className="general-results__note">{withLinks(note)}</p>
         ))}
-        {STATUS_NOTES[result.status] && (
-          <p className="general-results__source">{STATUS_NOTES[result.status]}</p>
-        )}
-        {result.notice && <p className="general-results__source">{result.notice}</p>}
-        {result.contextStatus === 'not_used' && (
+        {result.mode && (
           <p className="general-results__source">
-            Card context was not used: this model reads only your question.
+            {result.mode === 'model' ? `${result.provider ?? 'Model'} response` : 'Local response'}
           </p>
         )}
+        {result.dataset && <p className="general-results__source">Data: {result.dataset}</p>}
       </>
     );
   } else {
-    content = <p>Ask a question below to see results.</p>;
+    content = <p>{notice || 'Ask a question below to see results.'}</p>;
   }
 
   return (

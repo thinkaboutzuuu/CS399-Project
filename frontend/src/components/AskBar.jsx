@@ -2,7 +2,7 @@ import { useState } from 'react';
 import './AskBar.css';
 
 export default function AskBar({
-  onAsk, pending, context, onClearContext,
+  onAsk, pending, stopping, onStop, context, onClearContext,
 }) {
   const [question, setQuestion] = useState('');
 
@@ -36,14 +36,15 @@ export default function AskBar({
         aria-label="Ask a question"
         maxLength={1000}
       />
-      <button
-        type="submit"
-        className="ask-bar__submit"
-        aria-label="Submit question"
-        disabled={pending}
-      >
-        <img src="/figma/ask-search.svg" alt="" />
-      </button>
+      {pending ? (
+        <button type="button" className="ask-bar__stop" onClick={onStop} disabled={stopping}>
+          {stopping ? 'Stopping…' : 'Stop'}
+        </button>
+      ) : (
+        <button type="submit" className="ask-bar__submit" aria-label="Submit question">
+          <img src="/figma/ask-search.svg" alt="" />
+        </button>
+      )}
     </form>
   );
 }

@@ -2,15 +2,17 @@
 import argparse
 import asyncio
 import json
-import os
 import sys
 from dataclasses import asdict
 from getpass import getpass
 from pathlib import Path
 
+from openai import APIError
+
 from .agents import Answer, run
 from .charts import DEFAULT_GRAPH_DIR
-from .cihi import default_data_path
+from .cihi import COMPARISON_DIR, LTC_DATASETS, add_data_arguments, default_data_path
+from .providers import DEFAULT_PROVIDER, PROVIDERS, api_key, build_client, check_provider, model_name, provider_error
 from .trends import RateTable
 
 
@@ -19,16 +21,35 @@ async def main() -> None:
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("question", nargs="?", help="Question to ask the agents.")
     inputs.add_argument("--input", type=Path, help="Read one question from a UTF-8 text file.")
-    parser.add_argument("--data", type=Path, default=default_data_path(),
-                        help="CIHI export or metric,year,rate CSV. Defaults to data/cihi.csv when present.")
+    inputs.add_argument("--check-provider", action="store_true", help="Send one connection check to the selected model.")
+    add_data_arguments(parser)
     parser.add_argument("--max-queries", type=int, help="Maximum source reads (default 8 with a model, 2 offline).")
     parser.add_argument("--trace", action="store_true", help="Print each public blackboard post.")
-    parser.add_argument("--graph-dir", type=Path, default=DEFAULT_GRAPH_DIR,
-                        help="Where to save graphs. Defaults to initial_design/graphs.")
+    parser.add_argument("--graph-dir", type=Path, help="Override the default directory for this run's charts.")
+    parser.add_argument("--provider", choices=PROVIDERS, default=DEFAULT_PROVIDER, help="Live model provider (default Gemini).")
     modes = parser.add_mutually_exclusive_group()
-    modes.add_argument("--live", action="store_true", help="Try the model-driven team. Prompt for a Cohere key if needed.")
+    modes.add_argument("--live", action="store_true", help="Try the model-driven team. Prompt for an API key if needed.")
     modes.add_argument("--offline", action="store_true", help="Use local interpretation and evidence checks without a model.")
     args = parser.parse_args()
+    if args.check_provider:
+        if args.offline:
+            parser.error("--check-provider requires a live model.")
+        key = api_key(args.provider)
+        if not key:
+            parser.error(f"Set {args.provider.upper()}_API_KEY in this terminal.")
+        model = f"{PROVIDERS[args.provider][0]} {model_name(args.provider)}"
+        try:
+            await check_provider(key, args.provider)
+        except APIError as error:
+            status = getattr(error, "status_code", None)
+            http = f" (HTTP {status})" if status else ""
+            parser.exit(1, f"{model}{http}: {provider_error(args.provider, error)}\n")
+        except ValueError as error:
+            parser.exit(1, f"{model}: {error}\n")
+        print(f"{model} connection check passed.")
+        return
+    data = LTC_DATASETS[args.dataset] if args.dataset else args.data or default_data_path()
+    graph_dir = args.graph_dir or (COMPARISON_DIR / args.dataset / "graphs" if args.dataset else DEFAULT_GRAPH_DIR)
     if args.max_queries is not None and args.max_queries < 1:
         parser.error("--max-queries must be positive")
     try:
@@ -39,30 +60,20 @@ async def main() -> None:
                 parser.error(f"{input_path} is empty. Add a question and save the file.")
         else:
             question = args.question
-        table = RateTable(args.data)
+        table = RateTable(data)
     except (OSError, ValueError) as error:
         parser.error(str(error))
     client = None
-    key = os.getenv("COHERE_API_KEY", "").strip()
+    key = api_key(args.provider)
     if args.live or (key and not args.offline):
-        from autogen_ext.models.openai import OpenAIChatCompletionClient
-        from openai import omit
-
         if not key and sys.stdin.isatty():
-            key = getpass("Paste your Cohere API key (input hidden), then press Return: ").strip()
+            key = getpass(f"Paste your {PROVIDERS[args.provider][0]} API key (input hidden): ").strip()
         if not key:
-            parser.error("A Cohere API key is required. Run --live in a terminal or set COHERE_API_KEY.")
-        client = OpenAIChatCompletionClient(
-            model=os.getenv("COHERE_MODEL", "command-r-08-2024"), api_key=key,
-            base_url="https://api.cohere.ai/compatibility/v1", timeout=60, max_retries=0,
-            # AutoGen adds tool_choice="auto". Cohere's compatibility API selects tools with the tools field alone.
-            extra_body={"tool_choice": omit},
-            include_name_in_message=False,
-            model_info=dict(family="unknown", vision=False, function_calling=True,
-                            json_output=False, structured_output=False),
-        )
+            parser.error(f"Set {args.provider.upper()}_API_KEY or enter it at the live prompt.")
+        client = build_client(key, args.provider)
     try:
-        board = await run(question, table, max_queries=args.max_queries, client=client, graph_dir=args.graph_dir)
+        board = await run(question, table, max_queries=args.max_queries, client=client, graph_dir=graph_dir,
+                          provider=args.provider)
     except OSError as error:
         parser.exit(1, f"Could not complete the run: {error}\n")
     except ModuleNotFoundError as error:
@@ -76,10 +87,6 @@ async def main() -> None:
             tool = f" via {post.tool}" if post.tool else ""
             print(f"{i:02} {post.author} {type(post.content).__name__}{tool} {payload}")
     answer = board.latest(Answer)
-    if answer.status == "accepted":
-        for post in board.posts:
-            if post.tool == "model_unavailable":
-                print(f"{post.content.result} The answer below was generated offline.", file=sys.stderr)
     print(answer.text)
     if answer.graph:
         print(f"Graph: {answer.graph.filename}")

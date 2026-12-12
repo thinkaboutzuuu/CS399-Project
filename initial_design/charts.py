@@ -5,16 +5,20 @@ import math
 import re
 from collections import defaultdict
 from dataclasses import asdict, dataclass
+from itertools import cycle
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from textwrap import fill
 from threading import Lock
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from autogen_core import CancellationToken
 from autogen_core.tools import FunctionTool
 
 from .trends import Evidence, Query
+
+if TYPE_CHECKING:
+    from .home_reports import HomeReport
 
 
 ChartType = Literal["line", "bars", "scatter", "dot_grid"]
@@ -223,6 +227,84 @@ def _write_figure(fig, target: Path, description: str) -> None:
         temp.replace(target)
     finally:
         temp.unlink(missing_ok=True)
+
+
+def save_home_graph(directory: Path, report: "HomeReport") -> Path:
+    """Draw same-year rates with one row per indicator and a bar per home."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    contents = json.dumps(asdict(report), default=str, sort_keys=True)
+    digest = hashlib.sha256(contents.encode()).hexdigest()[:12]
+    target = directory / f"bars-home-indicators-{digest}.png"
+    directory.mkdir(parents=True, exist_ok=True)
+    labels = report.labels
+    width = 0.7 / len(labels)
+    with _draw_lock:
+        fig = Figure(figsize=(10, 2.1 + len(report.rows) * 0.48), dpi=150, layout="constrained")
+        FigureCanvasAgg(fig)
+        fig.suptitle(
+            f"Long-term care indicators, {report.request.year}–{report.request.year + 1}",
+            color=_ink, weight="bold",
+        )
+        ax = fig.subplots()
+        for i, (name, color) in enumerate(zip(labels, cycle((_blue, "#a44c1d", "#437355", "#674782", "#766327")))):
+            pairs = [(row_index, row.rates[i]) for row_index, row in enumerate(report.rows) if row.rates[i] is not None]
+            positions = [j + width * (i - (len(labels) - 1) / 2) for j, _ in pairs]
+            bars = ax.barh(positions, [float(rate) for _, rate in pairs], height=width * 0.9, color=color, label=name)
+            ax.bar_label(bars, labels=[f"{rate}%" for _, rate in pairs], padding=3, fontsize=8)
+        ax.set_yticks(range(len(report.rows)), [fill(row.title.removesuffix(" in Long-Term Care"), 31) for row in report.rows])
+        ax.invert_yaxis()
+        ax.set_xlim(0, 109)
+        ax.set_xticks(range(0, 101, 20))
+        ax.set_xlabel("Reported risk-adjusted rate (%)")
+        ax.legend(loc="upper right", framealpha=0.95)
+        fig.supxlabel(report.source, fontsize=8)
+        _write_figure(fig, target, contents)
+    return target
+
+
+def save_indicator_series(directory: Path, report: "HomeReport") -> Path:
+    """Draw one annual panel per indicator so gaps and direction remain visible."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    groups = defaultdict(list)
+    for row in report.rows:
+        if any(rate is not None for rate in row.rates):
+            groups[row.title]
+    for row in report.rows:
+        if row.title in groups:
+            groups[row.title].append(row)
+    if not groups:
+        raise ValueError("No numeric rates are available to draw.")
+    payload = json.dumps(asdict(report), default=str, sort_keys=True)
+    digest = hashlib.sha256(payload.encode()).hexdigest()[:12]
+    target = directory / f"line-home-indicators-{digest}.png"
+    directory.mkdir(parents=True, exist_ok=True)
+    with _draw_lock:
+        columns = min(2, len(groups))
+        rows = math.ceil(len(groups) / columns)
+        fig = Figure(figsize=(5.6 * columns, 2.45 * rows + 0.8), dpi=150, layout="constrained")
+        FigureCanvasAgg(fig)
+        axes = list(fig.subplots(rows, columns, squeeze=False).flat)
+        for ax, (title, observations) in zip(axes, groups.items()):
+            years = [item.year for item in observations]
+            for i, (name, color) in enumerate(zip(report.labels, cycle((_blue, "#a44c1d", "#437355", "#674782")))):
+                values = [float(item.rates[i]) if item.rates[i] is not None else math.nan for item in observations]
+                ax.plot(years, values, color=color, marker="o", markersize=3, label=name)
+            ax.set_title(fill(title.removesuffix(" in Long-Term Care"), 34), fontsize=9)
+            ax.set_xticks(years, [str(year) for year in years])
+            ax.set_ylabel("Rate (%)", fontsize=8)
+            ax.grid(axis="y", alpha=0.2)
+        for ax in axes[len(groups):]:
+            ax.set_visible(False)
+        if len(report.labels) > 1:
+            fig.axes[0].legend(fontsize=7)
+        fig.suptitle("Long-term care indicators by fiscal year", color=_ink, weight="bold")
+        fig.supxlabel(f"Fiscal start year | {report.source}", fontsize=8)
+        _write_figure(fig, target, payload)
+    return target
 
 
 def save_record_graph(directory: Path, rows: list[dict[str, str]], x: str, y: str, chart_type: ChartType,

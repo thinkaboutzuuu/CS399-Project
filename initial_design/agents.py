@@ -1,17 +1,21 @@
 """AutoGen roles and the control loop for one public blackboard."""
+import asyncio
+import re
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TypeVar
 
 from pydantic import BaseModel
 
-from autogen_core import AgentId, MessageContext, RoutedAgent, SingleThreadedAgentRuntime, message_handler
+from autogen_core import AgentId, CancellationToken, MessageContext, RoutedAgent, SingleThreadedAgentRuntime, message_handler
 from autogen_core.models import ChatCompletionClient
 from autogen_core.tools import FunctionTool
 
 from .charts import DEFAULT_GRAPH_DIR, Graph, generate_graph, text_only
 from .cihi import Place, Places
 from .family import DEFINITIONS, FUNCTION_PAIR, RESIDENT_SCOPE, Definition, ExplanationRequest, explain, functioning_explanation
+from .home_reports import HomeReport
 from .questions import local_cihi_request
 from .results_detail import with_detail
 from .trends import Evidence, Feedback, Query, RateTable, evaluate, parse_question, render
@@ -36,10 +40,11 @@ class Activity:
 
 class Post(BaseModel, frozen=True):
     author: str
-    content: Question | Query | Evidence | ExplanationRequest | Definition | Feedback | Activity | Answer
+    content: Question | Query | Evidence | HomeReport | ExplanationRequest | Definition | Feedback | Activity | Answer
     tool: str | None = None
 
 
+Trace = Callable[[Post], None]
 T = TypeVar("T")
 
 
@@ -47,6 +52,8 @@ class Board(BaseModel, frozen=True):
     posts: tuple[Post, ...]
     max_queries: int
     source_reads: int | None = None
+    route: str | None = None
+    resolved_question: str | None = None
 
     def latest(self, kind: type[T]) -> T:
         for post in reversed(self.posts):
@@ -99,8 +106,13 @@ class Interaction(RoutedAgent):
             query, evidence = board.latest(Query), board.latest(Evidence)
             question = board.latest(Question).text
             graph = None if text_only(question) else await generate_graph(query, evidence, self.graph_dir, ctx.cancellation_token)
-            # text = render(query, evidence)
             text = with_detail(render(query, evidence), query, evidence)
+            extreme = re.match(r"Show the (lowest|highest) annual rate for ", question, re.I)
+            if extreme and not query.other_metric:
+                choose = min if extreme[1].lower() == "lowest" else max
+                rate = choose(point.rate for point in evidence.points)
+                years = ", ".join(str(point.period or point.year) for point in evidence.points if point.rate == rate)
+                text = f"The {extreme[1].lower()} reported rate was {rate}% in {years}.\n{text}"
             if {query.metric, query.other_metric} == set(FUNCTION_PAIR):
                 text += "\n" + functioning_explanation()
             elif query.place and query.metric in DEFINITIONS and not query.other_metric:
@@ -168,22 +180,49 @@ def next_role(board: Board) -> str:
 
 
 async def run(question: str, table: RateTable, *, max_queries: int | None = None,
-              client: ChatCompletionClient | None = None, graph_dir: Path = DEFAULT_GRAPH_DIR) -> Board:
+              client: ChatCompletionClient | None = None, graph_dir: Path = DEFAULT_GRAPH_DIR,
+              history: tuple[dict, ...] = (), context: dict[str, str] | None = None,
+              local_question: str | None = None, provider: str | None = None,
+              trace: Trace | None = None, cancellation_token: CancellationToken | None = None) -> Board:
+    cancellation_token = cancellation_token or CancellationToken()
     model_tools = client is not None and client.model_info["function_calling"]
+    # Keep enough of the default budget for a local lookup and its annual follow-up.
+    recovery_reads = 2 if model_tools and max_queries is None else 0
     if max_queries is None:
         max_queries = 8 if model_tools else 2
     if max_queries < 1:
         raise ValueError("max_queries must be positive")
     if model_tools:
         from .deliberation import collaborate
-        board = await collaborate(question, table, client, graph_dir, max_queries)
-        if board.latest(Answer).status == "accepted" or board.query_count >= max_queries:
+        board = await collaborate(question, table, client, graph_dir, max_queries - recovery_reads,
+                                  history, context, provider, trace, cancellation_token)
+        board = board.model_copy(update={"max_queries": max_queries})
+        if board.latest(Answer).status in {"accepted", "partial"} or board.query_count >= max_queries:
             return board
-        local = await run(question, table, max_queries=max_queries - board.query_count, graph_dir=graph_dir)
-        if local.latest(Answer).status == "accepted":
-            return Board(posts=(*board.posts[:-1], Post(author="coordinator", content=Activity("Used the offline evidence tools.")),
-                                *local.posts[1:]), max_queries=max_queries, source_reads=board.query_count + local.query_count)
+        recovery_question = local_question if local_question and local_question != question else board.resolved_question or question
+        local = await run(recovery_question, table, max_queries=max_queries - board.query_count,
+                          graph_dir=graph_dir, cancellation_token=cancellation_token)
+        if local.latest(Answer).status == "accepted" or any(p.tool == "model_unavailable" for p in board.posts):
+            recovery = Post(author="coordinator", tool="local_recovery", content=Activity("Used the offline evidence tools."))
+            posts = (recovery, *local.posts[1:])
+            if trace:
+                for post in posts:
+                    trace(post)
+            return Board(posts=(*board.posts[:-1], *posts), max_queries=max_queries,
+                         source_reads=board.query_count + local.query_count, route=local.route,
+                         resolved_question=recovery_question)
         return board
+    question = local_question or question
+    start = Post(author="user", content=Question(question))
+    if trace:
+        trace(start)
+    if question.strip().casefold().rstrip("!.?") in {"hi", "hello", "hey", "thanks", "thank you"}:
+        reply = ("You're welcome." if question.strip().casefold().startswith("thank") else
+                 "Hi! I can help you explore long-term care rates, compare results and create charts.")
+        post = Post(author="interaction", content=Answer("accepted", reply))
+        if trace:
+            trace(post)
+        return Board(posts=(start, post), max_queries=max_queries)
     runtime = SingleThreadedAgentRuntime()
     metrics = tuple(table.titles or table.series)
     place_coverage = {place: table.coverage(place) for place in table.locations}
@@ -191,13 +230,19 @@ async def run(question: str, table: RateTable, *, max_queries: int | None = None
         metrics, table.coverage(None), graph_dir, table.places, place_coverage, "Indicator" in table.columns))
     await QueryAgent.register(runtime, "query", lambda: QueryAgent(table))
     await Evaluation.register(runtime, "evaluation", Evaluation)
-    board = Board(posts=(Post(author="user", content=Question(question)),), max_queries=max_queries)
+    board = Board(posts=(start,), max_queries=max_queries)
     runtime.start()
     try:
         while not isinstance(board.posts[-1].content, Answer):
             role = next_role(board)
-            post = await runtime.send_message(board, AgentId(role, "session"))
-            board = Board(posts=(*board.posts, post), max_queries=max_queries)
+            post = await runtime.send_message(board, AgentId(role, "session"), cancellation_token=cancellation_token)
+            if trace:
+                trace(post)
+            board = board.model_copy(update={"posts": (*board.posts, post)})
         return board
+    except asyncio.CancelledError:
+        cancellation_token.cancel()
+        await runtime.stop_when_idle()
+        raise
     finally:
         await runtime.close()

@@ -59,6 +59,7 @@ def check_place_phrasing(question: str, places: Places, metrics: tuple[str, ...]
 
 
 _YEAR = re.compile(r"\b((?:19|20)\d{2})(?:\s*[-–—/]\s*(\d{4}|\d{2})\b)?")
+NATIONAL_BENCHMARK = re.compile(r"\b(?:national|Canadian) (?:average|rate|benchmark)\b", re.I)
 
 
 def periods(question: str, bounds: tuple[int, int], kind: str) -> tuple[int, int]:
@@ -113,7 +114,7 @@ def local_cihi_request(question: str, metrics: tuple[str, ...], places: Places,
     try:
         selected = places.match(question)
         comparing_places = (len(selected) == 2 and len(matched) == 1 and
-                            re.search(r"\b(compare\w*|comparison|versus|vs|and|side by side)\b", text))
+                            re.search(r"\b(compare\w*|comparison|versus|vs|and|side by side|different|higher|lower|above|below|better|worse|outperform\w*)\b", text))
         if comparing_places:
             place, other_place = selected
         else:
@@ -155,6 +156,10 @@ def local_cihi_request(question: str, metrics: tuple[str, ...], places: Places,
     else:
         kind = "proportion"
     start, end = periods(question, bounds, kind)
+    if other_place and NATIONAL_BENCHMARK.search(question) and not _YEAR.search(question) and not re.search(
+        r"\b(over time|trend|histor\w*|changed?|since|years)\b", text
+    ):
+        start = end
     if len(matched) == 1 and not other_place:
         if start == end:
             kind = "proportion"
