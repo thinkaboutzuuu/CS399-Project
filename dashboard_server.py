@@ -60,9 +60,15 @@ def print_trace(post: Post, key: str) -> None:
 
 
 def progress_message(post: Post) -> str | None:
+    if post.tool == "coverage":
+        return "Checked the requested indicators and reporting years in the workbook."
     if isinstance(post.content, Evidence):
         count = len(post.content.points)
         return f"Retrieved {count} reported observations." if count else "The lookup found no available observations."
+    if post.tool == "lookup_peer_comparison" and hasattr(post.content, "result") and post.content.result.startswith("[E"):
+        return "Compared reported rates with peer medians and checked coverage."
+    if post.tool in {"run_sql", "analyze_rates"} and post.content.result.startswith("[E"):
+        return "Calculated results from the selected dataset."
     if post.tool == "read_rows":
         return "Checked the selected worksheet fields."
     if isinstance(post.content, HomeReport):
@@ -155,6 +161,21 @@ def home_evidence(report: HomeReport) -> dict:
     }
 
 
+def home_conclusion(report: HomeReport) -> dict | None:
+    if len(report.request.metrics) != 1 or len(report.labels) != 1:
+        return None
+    reported = [r for r in report.rows if r.rates[0] is not None]
+    if not reported:
+        return None
+    last = reported[-1]
+    year = last.year or report.request.year
+    caption = f"{report.labels[0]} · {label(report.request.metrics[0])} in {year}–{year+1}"
+    if len(reported) > 1:
+        first = reported[0]
+        caption += f". Change since {first.year}–{first.year+1} was {last.rates[0] - first.rates[0]:+f} percentage points."
+    return {"value": f"{last.rates[0]}%", "caption": caption}
+
+
 def limitations_for(answer: Answer, finding, data_name: str) -> list[str]:
     items = []
     if answer.status == "insufficient":
@@ -191,6 +212,8 @@ def split_answer(text: str, sources: set[str]):
 
 
 def offline_peer_overview(question: str, table: RateTable) -> HomeReport | None:
+    if table.workbook_rows is not None:
+        return None  # The workbook workflow resolves both snapshots and annual panels.
     if not table.locations or not re.search(r"\b(?:quality of care|overall (?:quality|performance))\b", question, re.I):
         return None
     if not re.search(r"\b(?:compare\w*|versus|vs)\b", question, re.I) or not re.search(
@@ -222,6 +245,8 @@ def offline_followup(question: str, table: RateTable, history: tuple[dict, ...],
     if not table.locations:
         return question
     extrema = re.fullmatch(r"(?:which year (?:was|had the)|when was it)\s+(?:the\s+)?(lowest|highest)[?!.]?", question, re.I)
+    if table.workbook_rows is not None and not extrema:
+        return question
     if not extrema and not re.match(r"^(?:and\b|what about\b|how about\b)", question, re.I):
         return question
     prior_question = card.get("question")
@@ -285,7 +310,7 @@ async def ask(question: str, table: RateTable, key: str, *,
                     print(scrub(post.content.result, key), file=sys.stderr, flush=True)
         answer = board.latest(Answer)
         report = next((post.content for post in reversed(board.posts) if isinstance(post.content, HomeReport)), None)
-        if client is not None and answer.status not in {"accepted", "partial"}:
+        if client is not None and board.route != "coverage" and answer.status not in {"accepted", "partial"}:
             local_report = offline_peer_overview(local_question, table)
     if local_report is not None:
         report = local_report
@@ -295,7 +320,7 @@ async def ask(question: str, table: RateTable, key: str, *,
             if board is None:
                 trace(Post(author="user", content=Question(question)))
             trace(Post(author="interaction", tool="peer_comparison", content=answer))
-    finding = single_finding(board) if board and answer.status in {"accepted", "partial"} and report is None else None
+    finding = single_finding(board) if board and board.route != "analysis" and answer.status in {"accepted", "partial"} and report is None else None
     if report is not None:
         evidence = home_evidence(report) if report.rows else None
         summary = report.summary if local_report else answer.text.partition(LIVE_EVIDENCE_MARK)[0]
@@ -304,7 +329,12 @@ async def ask(question: str, table: RateTable, key: str, *,
         evidence = evidence_for(*finding) if finding else None
         summary, notes, evidence_text = split_answer(answer.text, set(evidence["sources"]) if evidence else set())
     recovered = client is not None and (local_report is not None or any(post.tool == "local_recovery" for post in board.posts))
-    mode = "local_recovery" if recovered else "model" if client is not None else "offline"
+    coverage_only = board is not None and board.route == "coverage"
+    mode = "offline" if coverage_only or client is None else "local_recovery" if recovered else "model"
+    if coverage_only:
+        limitations = ["Missing rates cannot be treated as zero or replaced with rates from a different year."]
+    else:
+        limitations = report.limitations if report is not None else limitations_for(answer, finding, table.filename)
     return {
         "answer": answer.text,
         "resolvedQuestion": board.resolved_question if board and board.resolved_question else local_question,
@@ -316,10 +346,11 @@ async def ask(question: str, table: RateTable, key: str, *,
         "provider": PROVIDERS[provider][0] if mode == "model" else None,
         "summary": summary,
         "notes": notes,
-        "conclusion": conclusion_for(*finding) if finding else None,
+        "conclusion": home_conclusion(report) if report else conclusion_for(*finding) if finding else None,
         "evidence": evidence,
         "evidenceText": None if evidence else (evidence_text or None),
-        "limitations": report.limitations if report is not None else limitations_for(answer, finding, table.filename),
+        "limitations": limitations,
+        **(answer.analysis or {}),
     }
 
 
@@ -400,6 +431,11 @@ def make_handler(args, table: RateTable, key: str, *, output_dir: Path | None = 
                 file = FRONTEND_DIST / "index.html"
                 if not file.is_file():
                     return self.send_error(503, "Build the dashboard from the project root with npm --prefix frontend ci and npm --prefix frontend run build, then refresh.")
+            elif path.startswith("/api/reports/"):
+                name = path.removeprefix("/api/reports/")
+                file = (graph_dir / name).resolve()
+                if not re.fullmatch(r"peers-[0-9a-f]{18}\.html", name) or file.parent != graph_dir.resolve():
+                    return self.send_json(404, {"error": "Not found."})
             elif path.startswith("/api/graphs/"):
                 name = path.removeprefix("/api/graphs/")
                 file = (graph_dir / name).resolve()
@@ -465,7 +501,7 @@ def make_handler(args, table: RateTable, key: str, *, output_dir: Path | None = 
                             if (not isinstance(value, dict) or set(value) - {"title", "text", "question"}
                                     or any(not isinstance(text, str) or len(text) > 1600 for text in value.values())):
                                 raise ValueError
-                        elif (name not in {"question", "answer", "resolvedQuestion", "status", "graph"}
+                        elif (name not in {"question", "answer", "resolvedQuestion", "status", "graph", "route"}
                               or not isinstance(value, str) or len(value) > 1600):
                             raise ValueError
                 card = {name: context[name][:1600] for name in ("title", "text", "question")
@@ -505,8 +541,8 @@ def make_handler(args, table: RateTable, key: str, *, output_dir: Path | None = 
                             stream.write(json.dumps(record, ensure_ascii=False) + "\n")
                     except OSError as error:
                         print(f"Could not save query record to {log_path}: {error}", file=sys.stderr, flush=True)
-                        http_status = 500
-                        result = {"error": "Could not save the query record."}
+                        if http_status == 200:
+                            result["notice"] = "This answer could not be saved to the query log."
             finally:
                 run_lock.release()
             if streaming:

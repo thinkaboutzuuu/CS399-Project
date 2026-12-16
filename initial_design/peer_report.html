@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>@@title@@ | Peer review</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f6f7;color:#143345;font:16px/1.5 system-ui,sans-serif}
+main{max-width:1320px;margin:auto;padding:30px 4% 60px}
+header{padding:28px 0 20px;border-top:5px solid #167467}
+small,summary{font-weight:650;color:#126b61}small{letter-spacing:.09em;text-transform:uppercase}
+h1,h2,p{margin:0 0 12px}h1{font:600 clamp(28px,4vw,45px)/1.18 Georgia,serif;margin-top:10px;letter-spacing:-.025em}
+h2{font-size:20px;letter-spacing:-.02em}section,details{padding:24px;background:white;border:1px solid #d9e5e8;border-radius:13px;margin:0 0 18px}
+.overview{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.3fr);gap:24px;align-items:start}
+.lead p:first-child{font:600 22px/1.3 Georgia,serif}.lead{font-size:15px}.lead p:last-child{margin:0}
+img{width:100%;height:auto}.tools{display:flex;flex-wrap:wrap;align-items:end;gap:12px;margin:15px 0}
+label{flex:1;font-weight:600;font-size:13px}input,select,button{display:block;width:100%;min-width:145px;font:inherit;font-weight:400;font-size:14px;color:#143345;background:white;border:1px solid #91acb4;border-radius:6px;padding:9px;margin-top:4px}
+button{width:auto;background:#126b61;color:white;cursor:pointer}summary{cursor:pointer}details[open] summary{margin-bottom:14px}
+.hint,footer,details{font-size:14px;color:#466271}.scroll{max-height:74vh;overflow:auto;border-bottom:1px solid #dce6e8}
+table{width:100%;border-spacing:0;text-align:left;font-size:14px;font-variant-numeric:tabular-nums}
+td,th{padding:11px 9px;vertical-align:top;border-bottom:1px solid #dce6e8}th{position:sticky;top:0;background:#183e50;color:white;font-size:12px;white-space:nowrap}
+td:first-child{min-width:195px;font-weight:600}td span{display:block;font-size:12px;font-weight:400;margin-top:5px;color:#4f6069}
+.pos{background:#fff0e7;color:#893709}.neg{background:#e5f5f3;color:#155950}.flag{color:#8a3915;font-weight:bold}
+td.year{min-width:101px}td.year span{white-space:nowrap}#status{font-size:14px;font-weight:600}
+@media(max-width:920px){.overview{grid-template-columns:1fr}section,details{padding:16px}main{padding:16px}}
+@media print{body{background:white}.tools,button{display:none}.scroll{max-height:none;overflow:visible}table{font-size:10px}tr{break-inside:avoid}th{position:static}td,th{padding:4px}td:first-child,td.year{min-width:auto}td.year span{white-space:normal}*{print-color-adjust:exact}@page{size:landscape;margin:10mm}}
+</style>
+<main>
+<header><small>Long-term care &nbsp; / &nbsp; Site review &nbsp; / &nbsp; @@dates@@</small>
+<h1>@@title@@</h1>
+<p>@@count@@ facility records · Annual comparisons @@context@@ · CIHI risk-adjusted rates</p></header>
+<section class="overview"><div class="lead">@@summary@@</div><div>@@image@@
+<h2>What to check at your site</h2>
+<p>Look for a gap that recurs across years. Check the underlying rates and how many peers reported. A larger gap can reflect a change in the peer median, the site's rate or both.</p>
+<p class="hint">@@measures@@</p>
+<p class="hint">A flag identifies a pattern for follow-up. The test assumes that one year's rank does not predict the next under the null. Shared residents and differences in reporting can make a pattern look more unusual than it is.</p>
+</div></section>
+<details><summary>How the comparisons, ranking and tests work</summary>
+<p>For each year and measure we subtract the median of other reporting homes from the site's percentage. We orient the sign so positive always means @@direction@@. Each home counts once per measure and year. The sustained gap is the smallest oriented gap over every selected measure and year. Sorting it from high to low highlights consistently @@direction@@ results. The ranking excludes incomplete histories.</p>
+<p>For each home and measure we count years in the @@tail@@ 10% of reporting sites, including the home. Each eligible cohort has at least 10 sites. We round the number of slots down, include ties at the boundary and require a positive gap. The annual chance is the actual share meeting these conditions. We test home and measure pairs with at least three eligible years.</p>
+<p>The one-sided p-value is the probability of at least that many extreme years if each year's ranks were independently reassigned to reporting homes in that cohort. We calculate it using the exact Poisson-binomial distribution, then apply Holm's correction across all eligible home and measure pairs. A flag requires adjusted p ≤ 0.05. Filtering this report leaves the tests unchanged. This is an exploratory analysis of persistence, separate from CIHI's comparison against Canada.</p>
+@@limits@@
+</details>
+<section><h2>Site histories</h2>
+<p class="hint">Each year shows the gap in percentage points, followed by the home rate vs the peer median and the number of peers. Positive values mean @@direction@@. ✦ marks an extreme year. A dash means the comparison or test was unavailable.</p>
+<div class="tools">
+<label>Find a home<input id="search" type="search" placeholder="Name or province"></label>
+<label>Indicator<select id="metric"><option value="">All measures</option></select></label>
+<label>Include<select id="filter"><option value="">All histories</option><option value="flag">Flagged measures</option><option value="joint">Flagged on every measure</option><option value="sustained">Persistent gaps on all measures</option><option value="missing">Incomplete histories</option></select></label>
+<label>Sort by<select id="sort"><option value="flags">Flags first</option><option value="gap">Sustained gap</option><option value="latest">Latest gap</option><option value="name">Home name</option></select></label>
+<button id="print">Print filtered report</button></div>
+<p id="status" aria-live="polite"></p>
+<div class="scroll" tabindex="0"><table><thead><tr><th>Home / measure</th>@@periods@@<th>Extreme years</th><th>Adjusted p</th></tr></thead><tbody id="body"></tbody></table></div>
+<noscript>Enable JavaScript to search the site histories.</noscript>
+</section>
+<footer>Source · @@source@@ &nbsp; / &nbsp; CIHI long-term care facility rates &nbsp; / &nbsp; @@dates@@</footer>
+</main>
+<script>
+const rows=@@records@@;
+const get=id=>document.getElementById(id), flagged=r=>r[5]!==null&&r[5]<=.05;
+const key=r=>JSON.stringify(r.slice(0,2)), fails=new Set(rows.filter(r=>!flagged(r)).map(key));
+for(const name of new Set(rows.map(r=>r[2]))) get('metric').add(new Option(name,name));
+function render(){
+ const query=get('search').value.trim().toLowerCase(), filter=get('filter').value, metric=get('metric').value;
+ const visible=rows.filter(r=>(!metric||r[2]===metric)&&(r[0]+' '+r[1]).toLowerCase().includes(query)
+   &&(!filter||filter==='flag'&&flagged(r)||filter==='joint'&&!fails.has(key(r))||filter==='sustained'&&r[8]>0
+   ||filter==='missing'&&r[6].includes(null)));
+ const order=get('sort').value;
+ if(order==='name')visible.sort((a,b)=>a[0].localeCompare(b[0]));
+ if(order==='gap')visible.sort((a,b)=>(b[8]??-101)-(a[8]??-101));
+ if(order==='latest')visible.sort((a,b)=>(b[6].at(-1)?.[0]??-101)-(a[6].at(-1)?.[0]??-101));
+ get('status').textContent=new Set(visible.map(key)).size+' homes · '+visible.length+' measure histories';
+ const fragment=document.createDocumentFragment();
+ for(const r of visible){
+  const tr=document.createElement('tr');
+  function cell(text,detail,style=''){
+   const td=tr.insertCell();td.className=style;td.textContent=text;
+   if(detail){const note=document.createElement('span');note.textContent=detail;td.append(note)}
+   return td;
+  }
+  cell(r[0],r[2]+' · '+(r[1]||'Province missing'));
+  for(const year of r[6]){
+   if(!year){cell('—');continue}
+   const [gap,rate,median,n,hit,chance]=year;
+   const td=cell((gap>0?'+':'')+gap+(hit?' ✦':''),rate+'% vs '+median+'%','year '+(gap>0?'pos':gap<0?'neg':''));
+   const peers=document.createElement('span');peers.textContent=n+(n==='1'?' peer':' peers');td.append(peers);
+   td.title=chance==null?'Fewer than 10 reporting homes':(100*chance).toFixed(2)+'% in the extreme group';
+  }
+  cell(r[4]?r[3]+' / '+r[4]:'—','eligible years');
+  cell(r[5]==null?'—':r[5].toPrecision(3),r[7]==null?'Untested':(flagged(r)?'Flag · ':'')+'raw p '+r[7].toPrecision(3),flagged(r)?'flag':'');
+  fragment.append(tr);
+ }
+ get('body').replaceChildren(fragment);
+}
+for(const id of ['search','metric','filter','sort'])get(id).addEventListener('input',render);
+get('print').onclick=()=>window.print();
+render();
+</script>
+</html>

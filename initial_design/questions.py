@@ -59,6 +59,8 @@ def check_place_phrasing(question: str, places: Places, metrics: tuple[str, ...]
 
 
 _YEAR = re.compile(r"\b((?:19|20)\d{2})(?:\s*[-–—/]\s*(\d{4}|\d{2})\b)?")
+_LATEST = re.compile(r"\b(latest|currently|current|right now|today|most recent|(?:this|last) (?:fiscal )?year|newest)\b", re.I)
+_HISTORY = re.compile(r"\b(over time|histor\w*|trend\w*|years|since|each year|every year|year.by.year|year.over.year|change\w*|compared? (?:with|to) last year)\b", re.I)
 NATIONAL_BENCHMARK = re.compile(r"\b(?:national|Canadian) (?:average|rate|benchmark)\b", re.I)
 
 
@@ -91,6 +93,36 @@ def periods(question: str, bounds: tuple[int, int], kind: str) -> tuple[int, int
     if re.search(r"\b(?:last|latest|most recent|this) (?:fiscal )?year\b|\byear.over.year\b", question, re.I):
         return last - 1, last
     return first, last
+
+
+def fiscal(year):
+    return f"{year}–{year + 1}"
+
+
+def fiscal_window(years):
+    """List a discontinuous selection exactly, including any reporting gaps."""
+    if len(years) == 1 or years[-1] - years[0] + 1 != len(years):
+        return ", ".join(map(fiscal, years))
+    return f"{fiscal(years[0])} through {fiscal(years[-1])}"
+
+
+def selected_years(question, available, shared=()):
+    """A fiscal label is one year. A list selects discrete years. A range includes its interior."""
+    explicit = list(_YEAR.finditer(question))
+    if len(explicit) > 1 and not re.search(r"\b(between|from|through|until|since|trend|over time)\b|\d\s+to\s+\d", question, re.I):
+        return tuple(sorted({int(m[1]) for m in explicit}))
+    if not explicit and _LATEST.search(question) and not _HISTORY.search(question):
+        return (max(shared or available),)
+    if not explicit and re.search(r"\bcompared? (?:with|to) last year\b", question, re.I):
+        return tuple(range(min(available), max(available)+1))
+    start, end = periods(question, (min(available), max(available)), "trend")
+    # "Since" after the last report and "through" before the first report
+    # have no overlap. Preserve the stated boundary for the coverage check.
+    if start > end and len(explicit) == 1 and not explicit[0][2]:
+        return (int(explicit[0][1]),)
+    if not 1000 <= start <= end <= 9998:
+        raise ValueError("Choose a chronological reporting range.")
+    return tuple(range(start, end + 1))
 
 
 def local_cihi_request(question: str, metrics: tuple[str, ...], places: Places,

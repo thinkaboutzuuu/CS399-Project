@@ -16,22 +16,27 @@ from autogen_core.models import (AssistantMessage, ChatCompletionClient, Functio
 from autogen_core.tools import FunctionTool
 from openai import APIError, UnprocessableEntityError
 
+from .analysis_tools import Grouping, Order, Statistic, summarize_rates
 from .agents import Activity, Answer, Board, Post, Question, Trace
 from .charts import ChartType, Graph, chart_rule, save_graph, save_home_graph, save_indicator_series, save_record_graph, text_only
-from .cihi import HOME_REFERENCE, Place, words
+from .cihi import HOME_REFERENCE, PROVINCES, Place, words
+from .data_workspace import DataWorkspace
 from .family import DEFINITIONS
-from .home_reports import HomeReport, HomeRequest, PeerScope, lookup_home_report, lookup_indicator_series, lookup_peer_report
+from .facility_views import coverage_gap, resolve_view
+from .home_reports import HomeReport, HomeRequest, PeerScope, lookup_home_report, lookup_indicator_series, lookup_peer_report, peer_answer, shared_years
 from .name_search import NameSearch
-from .prompts import COORDINATOR, ROLES, SHARED
+from .peer_analysis import PeerAnalysis, analyze_peers, reporting_years
+from .peer_report import make_artifacts
+from .prompts import ACTION_FORMAT, COORDINATOR, ROLES, SHARED
 from .providers import PROVIDERS, provider_error
-from .questions import match_metrics, metric_terms
+from .questions import _YEAR, match_metrics, metric_terms, selected_years
 from .trends import Evidence, Query, RateTable, evaluate, fiscal_start, make_query, render
 
 
-Role = Literal["interaction", "query", "evaluation"]
-Deliverable = Literal["answer", "table", "chart"]
+Role = Literal["interaction", "query", "analysis", "evaluation"]
 TimeScope = Literal["unspecified", "same_period", "trend"]
 MODEL_WAIT_REPORT_SECONDS = 30
+RATE_LOOKUPS = {"lookup_rates", "indicator_series", "indicator_table", "lookup_peer_comparison"}
 
 
 @dataclass(frozen=True)
@@ -42,6 +47,7 @@ class Assignment:
 
 @dataclass
 class Finding:
+    """Model-facing text plus optional locally retained data and renderers."""
     text: str
     query: Query | None = None
     evidence: Evidence | None = None
@@ -51,12 +57,14 @@ class Finding:
     report: HomeReport | None = None
     filters: dict[str, list[str]] | None = None
     definitions: tuple[str, ...] = ()
+    data: dict | None = None
+    summary: str = ""
+    analysis: PeerAnalysis | None = None
 
 
 @dataclass(frozen=True)
-class Intent:
-    goal: str
-    deliverables: tuple[str, ...]
+class EvidenceScope:
+    """Optional coverage checks for explicitly selected observations."""
     places: tuple[str, ...]
     indicators: tuple[str, ...]
     years: tuple[int, ...]
@@ -71,6 +79,45 @@ def encoded(value) -> str:
     return json.dumps(value, ensure_ascii=False, default=str)
 
 
+def tool_arguments(tool: FunctionTool, raw: str) -> dict:
+    """Adapt equivalent selectors without dropping filters or choosing among multiple values."""
+    args = json.loads(raw)
+    params = tool.schema["parameters"]
+    fields = params["properties"]
+    if not isinstance(args, dict):
+        raise ValueError(f"{tool.name} needs an arguments object with keys from {list(fields)}.")
+
+    # A single selection can be used in either a scalar or a list parameter.
+    for names in (("place", "places", "series"), ("metric", "metrics", "indicator", "indicators"),
+                  ("year", "years"), ("province", "provinces"), ("scope", "peer_scope")):
+        target = next((name for name in names if name in fields), None)
+        supplied = [name for name in names if name in args]
+        if not target or not supplied:
+            continue
+        if len(supplied) > 1:
+            raise ValueError(f"Use only {target} for {tool.name} instead of {supplied}.")
+        value = args.pop(supplied[0])
+        if isinstance(value, list) and target in ("place", "metric", "year", "scope", "peer_scope"):
+            if len(value) != 1:
+                raise ValueError(f"{tool.name} needs one {target}. Choose a tool supporting multiple values or split the request.")
+            value = value[0]
+        args[target] = value
+
+    # Accept one scalar for a list field, including columns and evidence references.
+    for name, field in fields.items():
+        if name in args and args[name] is None and name not in params.get("required", []):
+            del args[name]
+        types = {variant.get("type") for variant in field.get("anyOf", [field])}
+        if types - {"null"} == {"array"} and isinstance(args.get(name), (str, int)):
+            args[name] = [args[name]]
+    unknown = sorted(set(args) - set(fields))
+    missing = sorted(set(params.get("required", [])) - set(args))
+    if unknown or missing:
+        raise ValueError(f"{tool.name} received unknown keys {unknown} and is missing required keys {missing}. "
+                         f"Allowed keys are {list(fields)}. Correct the arguments before retrying.")
+    return args
+
+
 class Workspace:
     """All mutable state belongs to one question. Evidence IDs refer to actual tool results."""
 
@@ -78,14 +125,20 @@ class Workspace:
                  history: tuple[dict, ...], context: dict[str, str] | None,
                  provider: str | None, trace: Trace | None = None):
         self.question, self.table, self.directory, self.budget = question, table, directory, budget
+        self.significance_requested = bool(re.search(r"\bsignifican(?:t|tly|ce)\b|\bstatistically\b|\bp[- ]value", question, re.I))
         self.posts = [Post(author="user", content=Question(question))]
         self.findings: dict[str, Finding] = {}
         self.row_searches = {}
+        self.report_searches = {}
+        self.attempted_report = False
         self.source_actions: dict[tuple[str, str], tuple[str, bool]] = {}
         self.repeated_source: str | None = None
+        self.last_failure: tuple[str, str, str] | None = None
         self.approved: tuple[str, list[str]] | None = None
         self.draft: tuple[str, list[str]] | None = None
-        self.intent: Intent | None = None
+        self.intent: dict | None = None
+        self.scope: EvidenceScope | None = None
+        self.database = DataWorkspace(table)
         self.completion_gap: str | None = None
         self.graph: tuple[str, Graph] | None = None
         self.answer: Answer | None = None
@@ -94,15 +147,25 @@ class Workspace:
         self.yielded = False
         # Configured providers select tools through JSON. Injected clients may use native tools.
         self.text_actions = provider is not None
-        self.require_intent = provider is not None
+        self.require_review = provider is not None
         self.provider_name = PROVIDERS[provider][0] if provider else "Model service"
         self.model_requests = 0
         self.history, self.context = history, context
         self.metric_aliases = metric_terms(tuple(table.titles or table.series))
+        self.metric_aliases.update({words(title): metric for metric, title in table.titles.items()})
         self.metric_search = NameSearch({term: (metric,) for term, metric in self.metric_aliases.items()}, min_letters=4)
         self.resolutions, self.ambiguities = self.resolve_mentions(question)
         self.resolved_question = self.apply_resolutions(question, self.resolutions)
+        self.view = resolve_view(self.resolved_question, table, self.history, self.context)
+        self.view_ref = None
         self.named_places = self.match_places(self.resolved_question)
+        self.named_homes = tuple(p for p in self.named_places if p.level == "Facility")
+        self.population_peers = bool(
+            not self.named_homes and not HOME_REFERENCE.search(question)
+            and re.search(r"\bpeers?\b", question, re.I)
+            and re.search(r"\b(homes|facilities|sites|organizations)\b", question, re.I)
+            and any(p.level == "Facility" for p in table.locations))
+        self.shared_years = shared_years(table, self.named_homes, table.titles)
         self.trace = trace
         if trace:
             trace(self.posts[0])
@@ -114,6 +177,48 @@ class Workspace:
 
     def record(self, role: str, tool: str, result: str):
         self.add_post(Post(author=role, tool=tool, content=Activity(result=result)))
+
+    def finish_if_unavailable(self, *, rate_lookup=False):
+        """An empty reader-selected window is conclusive. A bad tool guess is repairable."""
+        if self.table.workbook_rows is None:
+            return False
+        if self.view:
+            homes, metrics, years = self.view.homes, self.view.metrics, self.view.years
+        elif self.population_peers or (rate_lookup and _YEAR.search(self.resolved_question)):
+            # A custom calculation may need observations outside a standard view.
+            # Use dates in the question here too, never an agent's guessed year.
+            homes = self.named_homes
+            metrics = self.topic_indicators() or tuple(self.table.titles)
+            available = {y for h, data in self.table.locations.items() if h.level == "Facility"
+                         for m in metrics for y in data.get(m, {})}
+            if not available:
+                return False
+            try:
+                years = selected_years(self.resolved_question, available)
+            except ValueError:
+                return False
+        else:
+            return False
+        gap = coverage_gap(self.table, homes, metrics, years)
+        if not gap:
+            return False
+        self.spend_read()
+        summary, evidence = gap
+        if self.view:
+            self.resolved_question = self.view.recap()
+        self.route = "coverage"
+        self.record("query", "coverage", summary)
+        self.answer = Answer("insufficient", f"{summary}\n\nSupporting evidence\n{evidence}")
+        self.yielded = True
+        return True
+
+    def coverage_board(self):
+        if not self.finish_if_unavailable():
+            return None
+        self.add_post(Post(author="interaction", content=self.answer))
+        self.database.close()
+        return Board(posts=tuple(self.posts), max_queries=self.budget, source_reads=self.source_reads,
+                     route=self.route, resolved_question=self.resolved_question)
 
     async def call_model(self, role: str, client: ChatCompletionClient, messages, **options):
         self.model_requests += 1
@@ -154,44 +259,91 @@ class Workspace:
 
         # The model can select the same tools from text. Tool execution and validation stay local.
         role_instruction, *conversation = messages
-        prompt = (
-            role_instruction.content + "\n\n"
-            'Choose one action. Return only a JSON object of the form {"tool":"tool_name","arguments":{}}. '
-            "Copy the exact tool name from the list and use its declared arguments. "
-            "Agent roles are values for assign.role.\n"
-            + encoded([tool.schema for tool in tools])
-        )
-        history = encoded([message.model_dump() for message in conversation])
+        schemas = []
+        for tool in tools:
+            schema = tool.schema
+            params = schema["parameters"]
+            # Older clients supplied optional coverage flags. Keep accepting them, but let
+            # the live model describe success in its own words instead of filling a taxonomy.
+            if tool.name == "set_intent":
+                params["properties"] = {key: params["properties"][key] for key in ("goal", "criteria", "deliverables")}
+            params["additionalProperties"] = False
+            schemas.append(schema)
+        prompt = role_instruction.content + "\n\n" + ACTION_FORMAT + "\n" + encoded(schemas)
+        # Keep the board readable instead of escaping its JSON inside another JSON string.
+        history = conversation[0].content
+        if len(conversation) > 1:
+            history += "\nAction history:\n" + encoded([message.model_dump() for message in conversation[1:]])
+        if self.last_failure and len(conversation) > 1:
+            name, raw, reason = self.last_failure
+            history += "\nCorrect the previous attempt or take a different action: " + encoded(
+                {"tool": name, "arguments": raw, "feedback": reason})
         response = await self.call_model(role, client,
                                          [SystemMessage(content=prompt), UserMessage(content=history, source="board")],
                                          cancellation_token=token,
                                          extra_create_args={"response_format": {"type": "json_object"}})
-        if not isinstance(response.content, str):
-            return []
-        content = response.content.strip()
+        content = getattr(response, "content", None)
+        if isinstance(content, list) and all(isinstance(c, FunctionCall) for c in content):
+            return content
+        content = content.strip() if isinstance(content, str) else ""
         fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", content, re.DOTALL | re.IGNORECASE)
-        if fenced:
-            content = fenced[1]
         try:
-            action = json.loads(content)
-        except ValueError:
-            return response.content
-        if not isinstance(action, dict):
-            return []
-        if set(action) == {"tool", "arguments"} and isinstance(action["tool"], str) and isinstance(action["arguments"], dict):
-            return [FunctionCall(id=uuid4().hex, name=action["tool"], arguments=encoded(action["arguments"]))]
-        note = action.get("message")
-        return note if isinstance(note, str) else []
+            action = json.loads(fenced[1] if fenced else content)
+            if isinstance(action, str):
+                action = json.loads(action)
+            if isinstance(action, list) and len(action) == 1:
+                action = action[0]
+            if not isinstance(action, dict) or set(action) != {"tool", "arguments"}:
+                return []
+            arguments = action["arguments"]
+            if isinstance(arguments, str):
+                arguments = json.loads(arguments)
+            if isinstance(action["tool"], str) and isinstance(arguments, dict):
+                return [FunctionCall(id=uuid4().hex, name=action["tool"], arguments=encoded(arguments))]
+        except (ValueError, RecursionError):
+            pass
+        return []
+
+    def model_result(self, result: str) -> str:
+        """Leave full tables in the workspace and trace. Keep calculations and scope in context."""
+        ref = result.partition("]")[0].removeprefix("[")
+        finding = self.findings.get(ref)
+        if finding is None or len(result) < 1800:
+            return result
+        if finding.data and finding.data.get("peer_population"):
+            return f"[{ref}] {finding.summary}"
+        if finding.summary and finding.data:
+            data = finding.data
+            preview = {k: v for k, v in data.items() if k not in ("rows", "overlap")}
+            preview["conclusion"] = finding.summary
+            preview["preview"] = data["rows"][:3]
+            preview["display"] = "Full ranked rows retained locally. Cite this ID for the table."
+            return f"[{ref}] {encoded(preview)}"
+        if finding.report:
+            data = json.loads(finding.text)
+            for row in data["indicators"]:
+                for field in ("intervals", "benchmarks"):
+                    if not any(row.get(field) or []):
+                        row.pop(field, None)
+            return f"[{ref}] {encoded(data)}"
+        if finding.data and finding.rows and len(result) > 6000:
+            data = {**finding.data, "rows": finding.rows[:10], "more_rows": True}
+            return f"[{ref}] {encoded(data)}"
+        return result
 
     def state(self) -> str:
-        # Findings are stored once in the public record, including their sources and observations.
-        public = [{"by": p.author, "action": p.tool, "result": p.content.result}
+        public = [{"by": p.author, "action": p.tool, "result": self.model_result(p.content.result)}
                   for p in self.posts if isinstance(p.content, Activity)]
         prior_requests = [
             {name: turn[name] for name in ("question", "resolvedQuestion", "context", "graph") if turn.get(name)}
             for turn in self.history
         ]
-        return encoded({"request_recap": {"prior_requests": prior_requests, "selected_card": self.context,
+        correction = None
+        if self.last_failure:
+            name, raw, reason = self.last_failure
+            correction = {"tool": name, "arguments": raw, "feedback": reason}
+        return encoded({"correct_or_change_previous_action": correction,
+                        "request_recap": {"prior_requests": prior_requests, "selected_card": self.context,
                                           "latest_request": self.question},
                         "question": self.question, "recent_turns": self.history[-4:],
                         "resolved_question": self.resolved_question,
@@ -199,8 +351,16 @@ class Workspace:
                         "file": self.table.filename, "columns": self.table.columns,
                         "indexed_indicators": list(self.table.titles or self.table.series),
                         "published_place_matches_in_request": [asdict(place) for place in self.named_places],
+                        "shared_fiscal_start_years_for_named_homes": self.shared_years,
+                        "candidate_topic_indicators": self.topic_indicators(),
+                        "requested_rate_table": self.view.selectors() if self.view else None,
+                        "population_peer_analysis": ("Use lookup_peer_comparison without place or year for full history."
+                                                     if self.population_peers else None),
                         "public_board": public, "evidence_ids": list(self.findings),
-                        "intent": asdict(self.intent) if self.intent else None,
+                        "intent": self.intent, "coverage_checks": asdict(self.scope) if self.scope else None,
+                        "next_step": ("Address the review gap." if self.completion_gap else
+                                      "Use finish if the evidence answers the request. Only investigate a specific remaining gap."
+                                      if self.has_observations() else "Choose evidence that answers the request."),
                         "draft": self.draft, "completion_gap": self.completion_gap,
                         "approved_references": self.approved[1] if self.approved else [],
                         "chart_reference": self.graph[0] if self.graph else None,
@@ -273,13 +433,15 @@ class Workspace:
                   "indicators": indicators or (metrics if not search.strip() else []),
                   "matching_places": len(places), "places": [asdict(p) for p in places[:20]],
                   "corrections": fixes, "ambiguous_names": ambiguous}
+        if indicators and not places:
+            result["usage"] = "These are indicators. Pass them in metrics. Omit place to compare all homes to peers."
         lines = [f"Source: {self.table.filename}", "Columns: " + ", ".join(self.table.columns)]
         if result["indicators"]:
             lines.append("Indicators: " + ", ".join(result["indicators"]))
         if places:
             listed = ", ".join(f"{p.name} ({p.level})" for p in places[:20])
             lines.append(f"Reporting places ({len(places)} matches): {listed}")
-        return self.remember(Finding(encoded(result), display="\n".join(lines)))
+        return self.remember(Finding(encoded(result), display="\n".join(lines), data=result))
 
     def metric(self, name: str) -> str:
         metrics = tuple(self.table.titles or self.table.series)
@@ -307,11 +469,21 @@ class Workspace:
             raise ValueError(f"{name!r} could refer to {', '.join(labels[:8])}. Use the requested place or clarify.")
         raise ValueError(f"Use catalog to find one reporting place matching {name!r}.")
 
-    def lookup_rates(self, metric: str, place: str, kind: str = "trend", start: int | None = None,
-                     end: int | None = None, other_metric: str | None = None, other_place: str | None = None) -> str:
+    def lookup_rates(self, metric: str, place: str,
+                     kind: Literal["trend", "proportion", "comparison", "relationship", "variation", "net change"] | None = None,
+                     start: int | None = None, end: int | None = None, other_metric: str | None = None,
+                     other_place: str | None = None, year: int | None = None) -> str:
         """Read indexed percentages. Give a published place (Canada for national), analysis kind and optional fiscal start years.
-        Kinds: trend, proportion, comparison (two series), relationship, variation, net change. Empty place for a simple CSV.
-        Compare one indicator across two places with other_place. Omitted years use their overlap or latest single year."""
+        Use year for one period or start and end for a range. Defaults to comparison for two series,
+        proportion for one year and trend otherwise. Empty place for a simple CSV.
+        Compare one indicator across two places with other_place. For an undated facility rate use
+        indicator_series to preserve the full reporting history. A proportion is a single observation."""
+        if year is not None:
+            if start is not None or end is not None:
+                raise ValueError("Choose year for one period or start and end for a range.")
+            start = end = year
+        if kind is None:
+            kind = "comparison" if other_place or other_metric else ("proportion" if year is not None else "trend")
         location = self.place(place) if self.table.locations or place else None
         second = self.place(other_place) if other_place else None
         primary = self.metric(metric)
@@ -357,16 +529,42 @@ class Workspace:
         return place
 
     def indicator_table(self, places: list[str], metrics: list[str] | None = None, year: int | None = None) -> str:
-        """Retrieve published facility rates side by side for named homes, using one fiscal year.
+        """Directly compare named homes side by side using CIHI risk-adjusted rates in one fiscal year.
+        For a head-to-head comparison pass all named homes in places. Resident adjustment is already included.
         Omit metrics for all available indicators and omit year for the latest shared period.
         Includes favorable directions and available confidence intervals and benchmark labels.
-        Use lookup_rates for an annual series. The table can be charted with bars."""
+        Use indicator_series for annual rates. The table can be charted with bars."""
         homes = tuple(self.facility(name) for name in places)
         if not homes or len(set(homes)) != len(homes):
             raise ValueError("Supply one or more distinct facility names.")
         metric_names = tuple(dict.fromkeys(self.metric(metric) for metric in metrics)) if metrics else tuple(self.table.titles)
+        return self.facility_report(homes, metric_names, year)
+
+    def facility_report(self, homes, metrics, year, peer_scope=None):
+        """Resolve aliases, defaults and coverage before charging a read or recording evidence."""
+        self.attempted_report = True
+        periods = shared_years(self.table, homes, metrics)
+        if year is not None and year not in periods:
+            raise ValueError(f"No common reported measure for {year}–{year + 1}. Available fiscal start years: "
+                             f"{periods}. Preserve explicit user dates. For an undated request omit year. "
+                             "Use indicator_table with places for direct comparisons.")
+        if not periods:
+            raise ValueError("No shared reporting period for the selected facilities and measures. "
+                             "Check individual coverage with indicator_series.")
+        period = periods[-1] if year is None else year
+        key = (homes, frozenset(metrics), period, peer_scope)
+        if key in self.report_searches:
+            self.repeated_source = "lookup_peer_comparison" if peer_scope else "indicator_table"
+            self.yielded = True
+            return f"This request already returned {self.report_searches[key]}. Use the existing evidence."
         self.spend_read()
-        return self.remember_report(lookup_home_report(HomeRequest(homes, year, metric_names), self.table))
+        if peer_scope:
+            report = lookup_peer_report(homes[0], metrics, period, self.table, peer_scope)
+        else:
+            report = lookup_home_report(HomeRequest(homes, period, metrics), self.table)
+        result = self.remember_report(report)
+        self.report_searches[key] = f"E{len(self.findings)}"
+        return result
 
     def indicator_series(self, places: list[str], metrics: list[str] | None = None,
                          start: int | None = None, end: int | None = None, peer_scope: PeerScope | None = None) -> str:
@@ -382,14 +580,63 @@ class Workspace:
         self.spend_read()
         return self.remember_report(lookup_indicator_series(homes, names, start, end, self.table, peer_scope))
 
+    def matches_rate_request(self, name, args):
+        if name == "lookup_peer_comparison":
+            return self.view.peer_scope is not None or len(self.view.homes) > 1
+        if name == "lookup_rates":
+            return args.get("kind") in (None, "proportion", "comparison", "trend")
+        if name == "read_rows":
+            keys = {"Indicator", "Place or organization", "Time frame"}
+            columns = keys | {"Metric value", "Main metric", "Metric", "Unit of measure", "Province/territory",
+                              "Reporting level", "Confidence interval lower limit", "Confidence interval upper limit",
+                              "Performance comparison"}
+            return (set(args.get("filters") or {}) <= keys and set(args.get("columns") or ()) <= columns)
+        return name in {"indicator_table", "indicator_series"}
+
+    def select_rate_view(self, name, args):
+        """Combine a model's interpretation of an unfamiliar phrase with the reader's dates."""
+        if (not self.view and self.named_homes and self.table.workbook_rows is not None
+                and name in {"lookup_rates", "indicator_table", "indicator_series"}):
+            if name == "lookup_rates" and args.get("kind") not in (None, "proportion", "comparison", "trend"):
+                return False
+            suggested = args.get("metrics") or [args.get("metric"), args.get("other_metric")]
+            if self.scope and self.scope.all_indicators:
+                metrics = tuple(self.table.titles)
+            else:
+                metrics = tuple(self.metric(m) for m in suggested if isinstance(m, str) and m.strip())
+            if metrics:
+                self.view = resolve_view(self.resolved_question, self.table, self.history, self.context,
+                                         suggested_metrics=metrics)
+        return self.view is not None and self.matches_rate_request(name, args)
+
+    def read_view(self):
+        """Reuse the reader's selection even when an agent proposed just one slice of it."""
+        if self.view_ref:
+            self.repeated_source, self.yielded = "indicator_series", True
+            return f"This request already returned {self.view_ref}. Cite the complete rate table."
+        if self.finish_if_unavailable():
+            return self.answer.text
+        self.spend_read()
+        report = self.view.read(self.table)
+        result = self.remember_report(report)
+        self.view_ref = f"E{len(self.findings)}"
+        self.resolved_question = self.view.recap()
+        return result
+
     def remember_report(self, report: HomeReport) -> str:
-        result = {"series": report.labels, "year": report.request.year, "source": report.source,
+        if not report.rows:
+            raise ValueError(f"{report.summary} Check fiscal start years and the selected measures.")
+        result = {"places": [home.name for home in report.request.homes], "year": report.request.year, "source": report.source,
                   "indicators": [asdict(row) for row in report.rows], "summary": report.summary,
                   "notes": report.notes, "limitations": report.limitations, "peer_scope": report.peer_scope}
-        if not report.peer_comparison:
+        if report.peer_comparison:
+            # Give the model keyed facts instead of two anonymous positions in a rate array.
+            result["indicators"] = list(report.peer_facts())
+            result["comparison_basis"] = "One facility versus a cohort median. Compare named homes directly with indicator_table."
+        else:
             optional_columns = ("Confidence interval lower limit", "Confidence interval upper limit", "Performance comparison")
             result["unavailable_columns"] = [column for column in optional_columns if column not in self.table.columns]
-        return self.remember(Finding(encoded(result), display=report.evidence_text(), report=report))
+        return self.remember(Finding(encoded(result), display=report.evidence_text(), report=report, data=result))
 
     def row_filter(self, column: str, selection: str | list[str]) -> list[str]:
         """Resolve exact names and unambiguous aliases for the two indexed fields."""
@@ -433,14 +680,29 @@ class Workspace:
             return by_year[max(shared_years)]
         return ()
 
-    def read_rows(self, filters: dict[str, str | list[str]], columns: list[str],
-                  limit: int | None = None, latest_common: bool | None = None) -> str:
-        """Search source rows. Use a list of separate values for several homes or indicators. Values within a
-        list are alternatives. Use latest_common=true for a single shared fiscal year, or false for all periods.
-        Multi-home workbook reads default to the latest shared year when there is no Time frame filter."""
+    def read_rows(self, filters: dict[str, str | list[str]] | None = None, columns: list[str] | None = None,
+                  limit: int | None = None, latest_common: bool | None = None,
+                  places: list[str] | None = None, metrics: list[str] | None = None, year: int | None = None) -> str:
+        """Read distinct source rows. Select places and metrics by name and year by fiscal start year.
+        Omit columns for place, indicator, period and rate. Use exact board column names for columns
+        and extra filters (each value is a string or list of alternatives). Specify each field once.
+        Multiple homes default to their latest common year. Set latest_common=false for all periods.
+        Limit is 1 to 30. For population rankings or statistics use a full-cohort analysis instead."""
+        header = self.table.columns
+        cihi = "Indicator" in header
+        if columns is None:
+            columns = ["Place or organization", "Indicator", "Time frame", "Metric value"] if cihi else list(header)
+        filters = dict(filters or {})
+        selections = {"Place or organization": places, "Indicator" if cihi else "metric": metrics}
+        if year is not None:
+            selections["Time frame" if cihi else "year"] = [f"{year}–{year + 1}"] if cihi else [str(year)]
+        for field, values in selections.items():
+            if values is not None:
+                if field in filters:
+                    raise ValueError(f"{field} was selected twice. Remove it from filters.")
+                filters[field] = values
         if not columns or len(set(columns)) != len(columns) or (limit is not None and not 1 <= limit <= 30):
             raise ValueError("Choose distinct column names and a result limit from 1 to 30.")
-        header = self.table.columns
         missing_columns = [column for column in columns if column not in header]
         available_columns = [column for column in columns if column in header]
         workbook = self.table.workbook_rows is not None
@@ -460,9 +722,15 @@ class Workspace:
         if len(homes) > 1 or latest_common:
             columns = list(dict.fromkeys(["Place or organization", "Indicator", "Time frame", *columns]))
             columns = [column for column in columns if column in header]
-        limit = limit if limit is not None else (30 if latest_common else 12)
+        limit = limit if limit is not None else (30 if latest_common or len(homes) > 1 else 12)
         predicates = {header.index(column): frozenset(value.casefold() for value in choices)
                       for column, choices in filters.items()}
+        # Both dash styles denote the same fiscal period. Keep one year in the evidence.
+        if "Time frame" in filters:
+            periods = filters["Time frame"]
+            predicates[header.index("Time frame")] = frozenset(
+                period.replace("-", dash).replace("–", dash).casefold() for period in periods for dash in ("-", "–")
+            )
         # Check for an equivalent search after resolving aliases, before spending another read.
         signature = (frozenset(predicates.items()), frozenset(columns), frozenset(missing_columns), limit, latest_common)
         if signature in self.row_searches:
@@ -507,27 +775,29 @@ class Workspace:
         self.yielded = True
         return message
 
-    def set_intent(self, goal: str, deliverables: list[Deliverable], places: list[str] | None = None,
+    def set_intent(self, goal: str, deliverables: list[str] | None = None, places: list[str] | None = None,
                    indicators: list[str] | None = None, years: list[int] | None = None,
                    needs_observations: bool = True, all_indicators: bool = False,
                    time_scope: TimeScope = "unspecified", peer_comparison: bool = False,
-                   peer_scope: PeerScope | None = None) -> str:
-        """Set the user's intended outcome and the deliverables to verify. Use published places and indicators.
-        Include exact fiscal start years only when required. For an overall view use all_indicators=true and omit indicators.
-        Use time_scope=trend for a trajectory, same_period for a cross-sectional comparison.
-        Use peer_comparison=true for a benchmark against a group of peer facilities. Specify peer_scope when material.
-        Set needs_observations=false for definitions, schema, or availability. Revise the intent when new evidence clarifies it."""
-        goal = goal.strip()
-        if not goal or not deliverables or any(not 1000 <= year <= 9998 for year in years or ()):
-            raise ValueError("State an outcome, select deliverables, and use valid fiscal start years if needed.")
-        names = tuple(dict.fromkeys(self.place(name).name for name in places)) if places else ()
-        metrics = tuple(dict.fromkeys(self.metric(name) for name in indicators)) if indicators else ()
-        intent = Intent(goal, tuple(dict.fromkeys(deliverables)), names, metrics,
-                        tuple(dict.fromkeys(years or ())), needs_observations, all_indicators, time_scope,
-                        peer_comparison or peer_scope is not None, peer_scope)
-        if self.intent != intent:
-            self.intent, self.draft, self.approved, self.completion_gap = intent, None, None, None
-        return encoded(asdict(intent))
+                   peer_scope: PeerScope | None = None, criteria: str = "") -> str:
+        """Optionally record or revise a free-form goal and criteria describing what a good answer needs.
+        Only goal is required. Deliverables default to answer. Include chart or table if requested."""
+        if not goal.strip() or any(not 1000 <= year <= 9998 for year in years or ()):
+            raise ValueError("Give a goal and use fiscal start years for explicit periods.")
+        intent = {"goal": goal.strip(), "criteria": criteria.strip(),
+                  "deliverables": list(dict.fromkeys(deliverables or ["answer"]))}
+        names = tuple(dict.fromkeys(self.place(name).name for name in places or ()))
+        metrics = tuple(dict.fromkeys(self.metric(name) for name in indicators or ()))
+        # A peer median is defined relative to a target facility. A population has no such target.
+        benchmark = bool(names and (peer_comparison or peer_scope))
+        scope = None
+        if names or metrics or years or all_indicators or time_scope != "unspecified" or not needs_observations:
+            scope = EvidenceScope(names, metrics, tuple(dict.fromkeys(years or ())), needs_observations,
+                                  all_indicators, time_scope, benchmark, peer_scope if benchmark else None)
+        if self.intent != intent or self.scope != scope:
+            self.intent, self.scope = intent, scope
+            self.draft, self.approved, self.completion_gap = None, None, None
+        return encoded(intent)
 
     def observations(self, finding: Finding):
         """Yield the reporting place, metric and fiscal year actually present in a finding."""
@@ -557,17 +827,68 @@ class Workspace:
                 period = fiscal_start(year) if year else None
             except ValueError:
                 period = None
-            yield fields.get("Place or organization"), metric, period
+            yield fields.get("Place or organization") or fields.get("place"), metric, period
+
+    def progress(self):
+        """Compare productive state changes, ignoring extra log entries and role handoffs."""
+        return (tuple(self.findings), self.intent, self.scope, self.draft, self.graph, self.approved)
+
+    def missing_reference_table(self):
+        """Offer the reviewer a common baseline if separate facility requests stall."""
+        if (not self.attempted_report or len(self.named_homes) < 2 or not self.shared_years
+                or self.source_reads >= self.budget or self.approved or self.answer or self.draft):
+            return False
+        # Never substitute a different period for an explicitly dated request or follow-up.
+        if self.history or self.context or re.search(r"\b(?:19|20)\d{2}\b", self.question) or (self.scope and self.scope.years):
+            return False
+        return not any(f.report and set(self.named_homes) <= set(f.report.request.homes)
+                       for f in self.findings.values())
+
+    def needs_review(self, previous_ids, reviewed_ids, idle_turns):
+        ids = tuple(self.findings)
+        if not self.require_review or self.approved or self.answer or self.draft or ids == reviewed_ids:
+            return False
+        if not self.has_observations():
+            return False
+        if self.repeated_source or idle_turns >= 2:
+            return True
+        # An extra lookup can expand a calculation into pages of raw observations.
+        # Ask Evaluation what is still missing before making further requests.
+        return ids != previous_ids and any(self.findings[ref].summary for ref in previous_ids)
+
+    def has_observations(self):
+        return any(next(self.observations(f), None) is not None for f in self.findings.values())
 
     def check_evidence(self, references: list[str]) -> None:
         # Check coverage using the stored evidence. Evaluation reviews the proposed wording separately.
         findings = [self.findings[ref] for ref in references]
+        if self.require_review and self.view and not self.view_ref:
+            raise ValueError("Use indicator_series for the requested_rate_table before finishing. "
+                             "The table preserves the reader's selected facilities, measures and fiscal years.")
+        if self.view_ref and self.view_ref not in references:
+            raise ValueError(f"Cite {self.view_ref} for the requested homes, measures and reporting periods.")
+        if self.view_ref and references == [self.view_ref]:
+            # The rectangular report includes explicit missing entries. It can still be
+            # delivered as partial when one of the requested homes has no reported rate.
+            return
+        if self.population_peers and self.significance_requested and not any(f.analysis for f in findings):
+            raise ValueError("A population peer question needs comparisons across sites. Use lookup_peer_comparison "
+                             "with the topic indicators and omit place for all reporters.")
+        if len(findings) == 1 and findings[0].analysis and not self.scope:
+            # The comparison has already verified every referenced site and year.
+            return
         observed = {item for finding in findings for item in self.observations(finding)}
-        intent = self.intent
-        if self.require_intent and intent is None:
-            raise ValueError("Record the reader's intended outcome and scope with set_intent before final delivery.")
+        intent = self.scope
+        if all(f.rows == [] for f in findings):
+            raise ValueError("Empty results cannot verify a conclusion. Revise the query or report the gap.")
+        if self.significance_requested and all(f.data and "matching_places" in f.data for f in findings):
+            raise ValueError("The catalog only describes the source. Cite comparison data or state the missing evidence.")
         if intent and intent.needs_observations and not observed:
             raise ValueError("The goal needs reported observations. Retrieve the requested data or explain the source gap.")
+        # An aggregate can project away every grouping key. Evaluation checks the SQL,
+        # source and answer together instead of requiring raw columns in the result.
+        if all(f.data and "sql" in f.data for f in findings):
+            return
         if not observed or (intent and not intent.needs_observations):
             if intent and intent.indicators and any(f.definitions for f in findings):
                 missing = set(intent.indicators) - {name for f in findings for name in f.definitions}
@@ -625,12 +946,61 @@ class Workspace:
         if missing:
             raise ValueError("The cited evidence is missing required coverage for " + ", ".join(missing[:8]) + ".")
 
+    def checked_wording(self, answer: str, references: list[str]) -> str:
+        """Keep the selection of evidence model-driven. Compute peer claims from those rows."""
+        findings = [self.findings[ref] for ref in dict.fromkeys(references)]
+        if self.view_ref in references:
+            report = self.findings[self.view_ref].report
+            if not report.peer_comparison or report.time_series:
+                return report.summary
+            return peer_answer([report])
+        peers = [f.report for f in findings if f.report and f.report.peer_comparison]
+        if not peers and any(f.data and f.data.get("peer_population") for f in findings):
+            return "\n\n".join(f.summary for f in findings if f.summary)
+        if peers:
+            parts = [peer_answer(peers)]
+            for finding in findings:
+                if finding.report and not finding.report.peer_comparison:
+                    parts.append(finding.report.summary)
+                elif finding.summary:
+                    parts.append(finding.summary)
+            return "\n\n".join(parts)
+
+        # A descriptive population median can include the home. It is not a verified
+        # leave-one-out peer comparison, even when both figures happen to be equal.
+        if (re.search(r"\bpeer medians?\b", answer, re.I)
+                and re.search(r"%|\b(?:higher|lower|above|below|better|worse|favorable|equal)\b", answer, re.I)):
+            raise ValueError("Cite lookup_peer_comparison for each home and measure before comparing to its peer median.")
+
+        # Peer tests above use the tool's verified wording. Other inferences need
+        # a matching published benchmark. Rates, rankings and intervals alone cannot verify them.
+        notes = [f.evidence.benchmark_note for f in findings if f.evidence and f.evidence.benchmark_note]
+        for sentence in re.split(r"(?<=[.!?])\s+|[\n;]", answer):
+            if any(sentence.strip() in note for note in notes):
+                continue
+            # Remove expressions of uncertainty only where they qualify the statistical
+            # language. A separate disclaimer cannot cancel a positive claim.
+            remainder = re.sub(
+                r"\b(?:statistical )?significance (?:cannot|can't|is unknown|is unclear|is undetermined|"
+                r"is not (?:established|available)|was not (?:assessed|tested)|has not been established)\b"
+                r"|\b(?:cannot|can't|does not|do not|unable to) (?:infer|establish|verify|determine|show|assess) "
+                r"(?:statistical )?significance\b",
+                "", sentence, flags=re.I)
+            if not re.search(r"\bsignifican(?:t|tly|ce)\b|\bstatistically\b|\bp(?:[- ]value)?\s*[<=>≤≥]", remainder, re.I):
+                continue
+            raise ValueError("The cited data do not verify a statistical test. Describe the reported difference "
+                             "and state that statistical significance cannot be established, or quote the exact "
+                             "CIHI interpretation for the matching national benchmark.")
+        return answer.strip()
+
     def endorse(self, answer: str, references: list[str]) -> str:
-        """Approve a reader-facing conclusion and the evidence IDs that support it after reviewing the board."""
+        """Approve a conclusion and its supporting evidence IDs. The application renders peer results
+        from the cited home reports, so include every relevant report and only relevant measures."""
         if not answer.strip() or not references or any(ref not in self.findings for ref in references):
             raise ValueError("Endorse a conclusion with existing evidence IDs.")
         self.check_evidence(references)
-        self.approved = (answer.strip(), list(dict.fromkeys(references)))
+        answer = self.checked_wording(answer, references)
+        self.approved = (answer, list(dict.fromkeys(references)))
         self.draft, self.completion_gap = None, None
         self.yielded = True
         return f"Approved {references}. {answer}"
@@ -643,6 +1013,10 @@ class Workspace:
         if text_only(self.question):
             raise ValueError("The reader asked for text only.")
         finding = self.findings[reference]
+        if finding.analysis:
+            graph, _ = make_artifacts(self.directory, finding.analysis)
+            self.graph = (reference, graph)
+            return graph.filename
         if finding.query:
             path = save_graph(self.directory, finding.query, finding.evidence, chart_type)
         elif finding.report and finding.report.rows:
@@ -670,37 +1044,74 @@ class Workspace:
             raise ValueError("Ask Evaluation to review a conclusion with evidence first.")
         answer, refs = self.approved
         graph = self.graph[1] if self.graph and self.graph[0] in refs else None
-        visual = "chart" in self.intent.deliverables if self.intent else re.search(r"\b(chart|plot|graph)\b", self.question, re.I)
+        visual = "chart" in self.intent["deliverables"] if self.intent else re.search(r"\b(chart|plot|graph)\b", self.question, re.I)
         can_plot = any(f.query or (f.report and f.report.rows) or
                        (f.rows and not f.truncated and len(f.rows[0]) >= 2) for f in (self.findings[r] for r in refs))
         if graph and not Path(graph.filename).is_file():
             raise ValueError("The saved chart is unavailable. Render it again from the cited evidence.")
-        if visual and not text_only(self.question) and not graph and (can_plot or self.intent):
+        if (visual and not text_only(self.question) and not graph and (can_plot or self.intent)
+                and self.view_ref not in refs and not any(self.findings[r].analysis for r in refs)):
             raise ValueError("Draw the requested chart from one of the cited evidence IDs before publishing.")
-        if self.intent and "table" in self.intent.deliverables:
+        if self.intent and "table" in self.intent["deliverables"]:
             if not any(f.query or (f.report and f.report.rows) or f.rows for f in (self.findings[r] for r in refs)):
                 raise ValueError("Retrieve evidence that can be shown in the requested table before publishing.")
         return self.deliver(answer, refs, graph)
 
-    def deliver(self, answer: str, refs: list[str], graph: Graph | None, status: str = "accepted") -> str:
+    def deliver(self, answer: str, refs: list[str], graph: Graph | None, status: str = "accepted",
+                *, incomplete_review: bool = False) -> str:
+        answer = self.checked_wording(answer, refs)
+        if incomplete_review:
+            answer += "\n\nReview of this result was incomplete."
+        cards = None
+        analysis = next((self.findings[r].analysis for r in refs if self.findings[r].analysis), None)
+        if analysis:
+            try:
+                graph, cards = make_artifacts(self.directory, analysis, text_only(self.question))
+            except (OSError, ImportError, RuntimeError, ValueError) as exc:
+                self.record("interaction", "artifact_error", type(exc).__name__)
+                answer += "\n\nThe report could not be created. The calculated results are shown here."
+                status, graph = "partial", None
+            if analysis.unavailable_years or (self.significance_requested and not any(p.p is not None for p in analysis.profiles)):
+                status = "partial"
+        elif self.significance_requested and any(self.findings[r].report and self.findings[r].report.peer_comparison
+                                                  for r in refs):
+            status = "partial"
+        if status != "accepted" and any(self.findings[r].report and self.findings[r].report.peer_comparison for r in refs):
+            answer += "\n\nOnly the cited peer comparisons could be verified. The full request remains unresolved."
         evidence = "\n".join(self.findings[r].display or self.findings[r].text for r in refs)
         reports = [self.findings[r].report for r in refs if self.findings[r].report]
-        if len(reports) == 1:
-            report = reports[0]
+        if self.view_ref in refs or (len(reports) == 1 and len(refs) == 1):
+            report = self.findings[self.view_ref].report if self.view_ref in refs else reports[0]
+            if self.view_ref in refs and not graph and not text_only(self.question):
+                try:
+                    if report.time_series:
+                        path = save_indicator_series(self.directory, report)
+                        graph = Graph("line", str(path.resolve()), "local")
+                    elif re.search(r"\b(chart|graph|plot)\b", self.question, re.I):
+                        path = save_home_graph(self.directory, report)
+                        graph = Graph("bars", str(path.resolve()), "local")
+                except (OSError, ImportError, RuntimeError, ValueError) as exc:
+                    self.record("interaction", "artifact_error", type(exc).__name__)
+                    answer += "\n\nThe chart could not be created. The rates are in the evidence table."
+                    status = "partial"
+            if self.view_ref in refs and any(None in row.rates for row in report.rows):
+                status = "partial"
             self.route = "indicator_series" if report.time_series else "lookup_peer_comparison" if report.peer_comparison else "indicator_table"
             self.add_post(Post(author="query", tool=self.route, content=report))
-        self.answer = Answer(status, f"{answer}\n\nSupporting evidence\n{evidence}" if evidence else answer, graph)
+        if self.view_ref not in refs and any(self.findings[r].data and self.findings[r].rows for r in refs):
+            self.route = "analysis"
+        self.answer = Answer(status, f"{answer}\n\nSupporting evidence\n{evidence}" if evidence else answer, graph, cards)
         self.yielded = True
         return "Published the answer."
 
     def finish(self, answer: str, references: list[str]) -> str:
-        """Submit a supported answer for final delivery. A declared intent sends the draft to Evaluation for review.
+        """Submit a supported draft for Evaluation against the original request.
         Cite existing evidence IDs. Draw a requested chart from a cited finding or have Interaction create it."""
-        if self.intent:
+        if self.intent or self.require_review:
             if not answer.strip() or not references or any(ref not in self.findings for ref in references):
                 raise ValueError("Give a conclusion and existing evidence IDs.")
             self.check_evidence(references)
-            self.draft = (answer.strip(), list(dict.fromkeys(references)))
+            self.draft = (self.checked_wording(answer, references), list(dict.fromkeys(references)))
             self.approved, self.completion_gap = None, None
             return "Evidence coverage verified. Submitted the draft for Evaluation."
         self.endorse(answer, references)
@@ -710,6 +1121,10 @@ class Workspace:
         """Deliver useful partial findings after investigating a source or artifact gap. Describe exactly what remains unresolved."""
         if not gap.strip() or not self.findings or any(ref not in self.findings for ref in references):
             raise ValueError("Investigate the gap first, state it clearly, and cite only existing evidence IDs.")
+        if self.population_peers and self.significance_requested and self.source_reads < self.budget:
+            if not any(self.findings[r].analysis for r in references):
+                raise ValueError("Before reporting a gap, use lookup_peer_comparison without place for a statistical "
+                                 "screen across reporting homes, then cite its evidence ID.")
         text = "\n\n".join(part for part in (answer.strip(), gap.strip()) if part)
         graph = self.graph[1] if self.graph and self.graph[0] in references else None
         return self.deliver(text, list(dict.fromkeys(references)), graph, "partial" if answer.strip() and references else "insufficient")
@@ -718,29 +1133,152 @@ class Workspace:
         """Ask for a specific detail necessary to proceed. If part is already answerable, endorse and publish that part with the follow-up."""
         if not question.strip():
             raise ValueError("Ask for the specific missing detail.")
-        self.answer = Answer("clarify", question.strip())
+        self.answer = Answer("clarify", self.checked_wording(question, []))
         self.yielded = True
         return "Requested clarification."
 
-    def lookup_peer_comparison(self, place: str, metrics: list[str] | None = None, year: int | None = None,
-                               scope: PeerScope = "province") -> str:
-        """Retrieve a named home's rates and same-year medians and reporting counts for other reporting homes.
-        Choose the same province or all reporting facilities. Omit metrics for all indicators and year for the latest period."""
-        home = self.facility(place)
-        names = tuple(dict.fromkeys(self.metric(metric) for metric in metrics)) if metrics else tuple(self.table.titles)
+    def topic_indicators(self):
+        """Preserve specific phrases. A short topic may cover multiple published measures."""
+        text = self.resolved_question
+        matches = set()
+        for mention in self.metric_search.mentions(text):
+            if mention.approximate:
+                continue
+            matches.update(mention.candidates)
+            term = words(text[mention.start:mention.end])
+            matches.update(m for m in self.table.titles if f" {term} " in f" {words(m)} ")
+        return tuple(m for m in self.table.titles if m in matches)
+
+    def lookup_peer_comparison(self, place: str | None = None, metrics: list[str] | None = None,
+                               year: int | None = None, scope: PeerScope = "province",
+                               outcome: Literal["worse", "better", "all"] = "all",
+                               start: int | None = None, end: int | None = None,
+                               provinces: list[str] | None = None) -> str:
+        """Analyze which homes stand out vs peers. Omit place for a population, omit dates for
+        full history, use outcome=worse or better. Includes annual gaps, statistical screening
+        of persistence, a chart and a searchable report. Peers default to the same province.
+        Optional provinces restrict the target sites by full province or territory name.
+        For one named home supply place for a single year. For named head-to-head use indicator_table."""
+        misplaced = self.metric_aliases.get(words(place)) if place and words(place) not in self.table.places.aliases else None
+        if misplaced:
+            if self.named_homes or self.ambiguities or ((self.context or self.history) and not self.population_peers):
+                raise ValueError(f"{place!r} is an indicator. Put it in metrics. Use a facility for place or omit place for all homes.")
+            metrics = [misplaced, *(metrics or [])]
+            place = None
+        if place is not None:
+            if provinces:
+                raise ValueError("For a named facility use place alone. The provinces filter selects groups of homes.")
+            if start is not None or end is not None:
+                raise ValueError("Use indicator_series with peer_scope for one facility over time.")
+            names = tuple(dict.fromkeys(self.metric(m) for m in metrics)) if metrics else tuple(self.table.titles)
+            return self.facility_report((self.facility(place),), names, year, scope)
+        if self.named_homes or HOME_REFERENCE.search(self.resolved_question):
+            raise ValueError("Specify the target facility in place. Use indicator_table for a direct comparison.")
+
+        topic = self.topic_indicators()
+        names = tuple(dict.fromkeys(self.metric(m) for m in metrics)) if metrics else topic or tuple(self.table.titles)
+        if topic and (misplaced or set(names) <= set(topic) or (self.population_peers and set(names) == set(self.table.titles))):
+            names = topic
+        if outcome == "all":
+            outcome = "better" if re.search(r"\b(better|best|outperform\w*)\b", self.question, re.I) else "worse"
+        regions = tuple(sorted(set(provinces or [p for p in PROVINCES if words(p) in words(self.question)])))
+        years = reporting_years(self.table, names, self.resolved_question, year, start, end)
+        key = (frozenset(names), years, scope, outcome, regions)
+        if key in self.report_searches:
+            self.repeated_source, self.yielded = "lookup_peer_comparison", True
+            return f"This request already returned {self.report_searches[key]}. Cite its results."
         self.spend_read()
-        return self.remember_report(lookup_peer_report(home, names, year, self.table, scope))
+        analysis = analyze_peers(self.table, names, years, scope, outcome, regions)
+        result = analysis.brief()
+        if misplaced:
+            result["correction"] = f"Moved {misplaced!r} from place to metrics. Compared all reporting homes."
+        self.report_searches[key] = f"E{len(self.findings)+1}"
+        return self.remember(Finding(encoded(result), rows=analysis.rows, data=result, summary=analysis.summary,
+                                     display=analysis.evidence, analysis=analysis))
+
+    def analyze_rates(self, metrics: list[str] | None = None, places: list[str] | None = None,
+                      provinces: list[str] | None = None, year: int | None = None,
+                      group_by: Grouping = "place", statistic: Statistic = "mean", order: Order = "ascending",
+                      limit: int = 10, minimum: float | None = None, maximum: float | None = None) -> str:
+        """Rank or summarize all reporting facilities, including unnamed homes. Omit metrics for all
+        indicators ranked separately, year for latest shared period. Filter by full province names,
+        places or inclusive percentage bounds. Group by place, province or all. Statistics are unweighted.
+        Use favorable for best outcomes, ascending for lowest, descending for highest. Limit applies
+        after sorting (1–100 per indicator). overlap identifies shared first ranks across all measures
+        before display limits. Missing rates excluded. Check cutoff ties before claiming winners."""
+        names = list(self.table.titles) if metrics is None else list(dict.fromkeys(self.metric(m) for m in metrics))
+        homes = {home for home in self.table.locations if home.level == "Facility"}
+        if places is not None:
+            homes &= {self.facility(name) for name in places}
+        if provinces is not None:
+            requested = {p.strip().casefold() for p in provinces}
+            available = {home.province.casefold() for home in homes}
+            if requested - available:
+                raise ValueError(f"Choose provinces in the selected cohort: {sorted(available)}.")
+            homes = {home for home in homes if home.province.casefold() in requested}
+        self.spend_read()
+        period, rows, coverage, overlap = summarize_rates(self.table.locations, homes, names, year, group_by,
+                                                statistic, order, limit, minimum, maximum)
+        filters = {"places": places, "provinces": provinces, "year": period, "minimum": minimum, "maximum": maximum}
+        note = "Unweighted facility statistics. Missing rates excluded. Ranks are per indicator, with equal values tied."
+        result = {"source": self.table.filename, "filters": filters, "group_by": group_by, "statistic": statistic,
+                  "coverage": coverage, "rows": rows, "note": note, "overlap": overlap}
+        leaders = overlap["first_on_every_measure"]
+        unit = "" if statistic == "count" else "%"
+        measures = ", ".join(f"{name} ({'lowest' if item['order'] == 'ascending' else 'highest'} {item['first_value']}{unit})"
+                             for name, item in coverage.items() if item["reported"] and item["groups"])
+        population = {"place": "homes", "province": "provinces", "all": "groups"}[group_by]
+        period_text = f"{period}–{period+1}"
+        if group_by == "all":
+            summary = f"Selected facilities in {period_text}, {statistic} by indicator: " + ", ".join(
+                f"{m} {c['first_value']}{unit}" for m, c in coverage.items() if c["groups"])
+        elif any(not item["groups"] for item in coverage.values()):
+            summary = f"Some measures have no matching data in {period_text}. No joint ranking is available."
+        else:
+            summary = (f"In {period_text}, {len(leaders)} of {overlap['groups_with_all_measures']:,} "
+                       f"{population} with complete data ranked first across the selected measures "
+                       f"using the {statistic} for {measures}.")
+            if leaders:
+                summary += " " + ", ".join(leaders[:limit]) + ("." if len(leaders) <= limit else " (additional ties omitted).")
+        lines = [summary, " | ".join(rows[0]), *(" | ".join(row.values()) for row in rows), note]
+        for metric, counts in coverage.items():
+            lines.append(f"{metric}: {counts['reported']} reported, {counts['missing']} missing, "
+                         f"{counts['included']} included. Showing {counts['shown']} of {counts['groups']} groups "
+                         f"({counts['order']}). Additional ties at cutoff: {counts['additional_ties_at_cutoff']}.")
+        lines.append(f"Source: {self.table.filename}. Filters: {encoded(filters)}")
+        return self.remember(Finding(encoded(result), rows=rows, display="\n".join(lines), data=result, summary=summary))
+
+    def run_sql(self, sql: str, limit: int = 30) -> str:
+        """Compute over full data with one read-only SQLite SELECT or WITH. Joins, INTERSECT,
+        grouping and window functions are available. rates(place, province, metric, year, rate, direction)
+        contains reported facility percentages, indexed_indicators names and integer fiscal start years.
+        worksheet contains the original board columns as text. Quote column names with double quotes.
+        Keep nulls distinct from zero. Use unique aliases. Display limit 1–100 applies after computation."""
+        self.spend_read()
+        rows, truncated = self.database.query(sql, limit)
+        if not rows:
+            raise ValueError("No rows matched. Check metric names, period and conditions before retrying.")
+        result = {"source": self.table.filename, "filters": {}, "sql": sql, "rows": rows, "more_rows": truncated}
+        lines = [" | ".join(rows[0]), *(" | ".join(row.values()) for row in rows)]
+        if truncated:
+            lines.append("Additional rows omitted. Aggregate before drawing conclusions about the full result.")
+        lines.append(f"Source: {self.table.filename}")
+        return self.remember(Finding(encoded(result), rows=rows, truncated=truncated,
+                                     display="\n".join(lines), data=result))
 
     def source_methods(self):
         sources = (self.catalog, self.lookup_rates, self.read_rows, self.lookup_definitions)
-        if self.table.locations:
-            sources += (self.indicator_table, self.indicator_series, self.lookup_peer_comparison)
+        if any(place.level == "Facility" for place in self.table.locations):
+            sources += (self.indicator_table, self.indicator_series, self.lookup_peer_comparison, self.analyze_rates)
+            if self.table.workbook_rows is not None:
+                sources += (self.run_sql,)
         return sources
 
     def tools(self, role: Role | Literal["coordinator"]):
         sources = self.source_methods()
         actions = {"interaction": (self.post, self.draw_graph, self.publish, self.clarify),
                    "query": (*sources, self.post),
+                   "analysis": (*sources, self.post),
                    "evaluation": (self.post, self.endorse),
                    "coordinator": (*sources, self.set_intent, self.draw_graph, self.finish,
                                    self.publish, self.report_gap, self.clarify)}
@@ -750,26 +1288,56 @@ class Workspace:
     async def execute(self, call: FunctionCall, tools, token) -> tuple[str, bool]:
         """Validate and execute one action, sharing lookup results and failed arguments across roles."""
         key = None
+        self.repeated_source = None
+        previous_failure, self.last_failure = self.last_failure, None
         try:
+            if previous_failure and previous_failure[:2] == (call.name, call.arguments):
+                self.repeated_source, self.yielded = call.name, True
+                self.last_failure = previous_failure
+                return f"These arguments already failed. Change the request. {previous_failure[2]}", True
             tool = tools.get(call.name)
             if tool is None:
                 raise ValueError(f"{call.name!r} is unavailable. Available tools: {', '.join(tools)}.")
-            args = json.loads(call.arguments)
-            if not isinstance(args, dict) or set(args) - set(tool.schema["parameters"]["properties"]):
-                raise ValueError("Use the named arguments in this tool's schema.")
+            args = tool_arguments(tool, call.arguments)
+            # A rate question constrains the data independently of which lookup tool
+            # the agent picked. Leave custom calculations and raw metadata requests intact.
+            use_view = self.require_review and self.select_rate_view(call.name, args)
+            if (not self.view and call.name in RATE_LOOKUPS | {"analyze_rates"}
+                    and not self.has_observations()
+                    and self.finish_if_unavailable(rate_lookup=True)):
+                return self.answer.text, False
+            # Resolve standalone peer requests from the reader's dates, including
+            # explicit snapshots. A follow-up may inherit its dates from context.
+            if (call.name == "lookup_peer_comparison" and self.population_peers
+                    and not self.history and not self.context and not self.has_observations()):
+                for field in ("year", "start", "end"):
+                    args.pop(field, None)
             # Share previous lookup results and errors across roles for this question.
             if any(method.__name__ == call.name for method in self.source_methods()):
-                key = (call.name, json.dumps(args, sort_keys=True, ensure_ascii=False))
+                key = ("indicator_series", "requested_rate_table") if use_view else (
+                    call.name, json.dumps(args, sort_keys=True, ensure_ascii=False))
                 if key in self.source_actions:
                     self.repeated_source, self.yielded = call.name, True
                     previous, failed = self.source_actions[key]
                     if failed:
+                        self.last_failure = (call.name, call.arguments, previous)
                         return f"These arguments already failed. Change the request. {previous}", True
                     reference = previous.partition("]")[0].removeprefix("[")
                     return f"This request already returned {reference}. Reuse the existing evidence or change the request.", False
-            result = str(await tool.run_json(args, cancellation_token=token)), False
-        except (TypeError, ValueError) as exc:
+            if use_view:
+                result = await asyncio.to_thread(self.read_view), False
+            else:
+                result = str(await tool.run_json(args, cancellation_token=token)), False
+        except (OSError, ImportError, RuntimeError) as exc:
+            if call.name != "draw_graph":
+                raise
+            result = "Chart unavailable. Finish with the verified results and explain the missing chart.", True
+            self.record("interaction", "artifact_error", type(exc).__name__)
+        except (TypeError, ValueError, OverflowError, RecursionError) as exc:
             result = str(exc), True
+            # A role mismatch is temporary. Never block another role from using its own tool.
+            if call.name in tools:
+                self.last_failure = (call.name, call.arguments, str(exc))
             if call.name in {"finish", "endorse", "publish"}:
                 self.completion_gap = result[0]
         if key is not None and self.repeated_source is None:
@@ -790,6 +1358,7 @@ class Collaborator(RoutedAgent):
                     UserMessage(content=work.state() + "\nCurrent assignment: " + message.task, source="coordinator")]
         work.yielded = False
         work.repeated_source = None
+        consecutive_errors = 0
         # A specialist can take several steps before returning control to the coordinator.
         for _ in range(6):
             calls = await work.request_action(self.role, self.client, messages, list(self.actions.values()), ctx.cancellation_token)
@@ -797,7 +1366,13 @@ class Collaborator(RoutedAgent):
                 work.record(self.role, "post", calls)
                 return
             if not calls:
-                return
+                feedback = 'Return one JSON object with "tool" and "arguments" matching an available schema.'
+                work.record(self.role, "action_error", feedback)
+                consecutive_errors += 1
+                if consecutive_errors >= 2:
+                    return
+                messages.append(UserMessage(content=feedback, source="repair"))
+                continue
             messages.append(AssistantMessage(content=calls, source=self.role))
             results = []
             for call in calls:
@@ -805,7 +1380,10 @@ class Collaborator(RoutedAgent):
                     break
                 output, error = await work.execute(call, self.actions, ctx.cancellation_token)
                 work.record(self.role, call.name, output)
-                results.append(FunctionExecutionResult(name=call.name, call_id=call.id, content=output, is_error=error))
+                consecutive_errors = consecutive_errors + 1 if error else 0
+                if consecutive_errors >= 2:
+                    return
+                results.append(FunctionExecutionResult(name=call.name, call_id=call.id, content=work.model_result(output), is_error=error))
             if work.yielded:
                 return
             messages.append(FunctionExecutionResultMessage(content=results))
@@ -817,6 +1395,8 @@ async def collaborate(question: str, table: RateTable, client: ChatCompletionCli
                       cancellation_token: CancellationToken | None = None) -> Board:
     cancellation_token = cancellation_token or CancellationToken()
     work = Workspace(question, table, directory, budget, history, context, provider, trace)
+    if result := work.coverage_board():
+        return result
     runtime = SingleThreadedAgentRuntime()
     for role in ROLES:
         await Collaborator.register(runtime, role, lambda role=role: Collaborator(role, client, work))
@@ -831,7 +1411,7 @@ async def collaborate(question: str, table: RateTable, client: ChatCompletionCli
     def reply(message: str) -> None:
         if not message.strip() or work.intent or work.findings or re.search(r"\d|%", message):
             raise ValueError("Use finish or report_gap for evidence-backed conclusions.")
-        work.answer = Answer("accepted", message.strip())
+        work.answer = Answer("accepted", work.checked_wording(message, []))
         work.record("coordinator", "reply", "Delivered a conversational response.")
 
     social = FunctionTool(reply, "Reply directly to a greeting, thanks, or a question about dashboard capabilities.")
@@ -840,6 +1420,8 @@ async def collaborate(question: str, table: RateTable, client: ChatCompletionCli
     invalid_actions = 0
     repeated_turns = 0
     recovered_stall = False
+    review_failed = False
+    last_review = ()
     active_role = "coordinator"
 
     async def delegate(role: Role, task: str) -> None:
@@ -850,13 +1432,21 @@ async def collaborate(question: str, table: RateTable, client: ChatCompletionCli
 
     async def recover_stall() -> bool:
         nonlocal recovered_stall, repeated_turns, invalid_actions
-        if recovered_stall or not (work.intent or work.named_places):
+        # Planning is optional. A catalog-only run still has the original request to investigate.
+        discovery_only = work.require_review and work.findings and not work.has_observations()
+        if recovered_stall or not (work.intent or work.named_places or discovery_only):
             return False
         recovered_stall = True
-        role: Role = "interaction" if work.approved else "query"
-        goal = work.intent.goal if work.intent else work.resolved_question
+        if work.approved:
+            role: Role = "interaction"
+        elif work.has_observations():
+            role = "analysis"
+        else:
+            role = "query"
+        goal = work.intent["goal"] if work.intent else work.resolved_question
+        last_issue = work.last_failure[2] if work.last_failure else None
         task = (f"The previous attempts stalled. Advance the original goal: {goal}\n"
-                f"Current gap: {work.completion_gap or 'Inspect the board for evidence or deliverables still needed.'}\n"
+                f"Current gap: {work.completion_gap or last_issue or 'Inspect the board for evidence or deliverables still needed.'}\n"
                 "Reuse findings and try a different action for any repeated lookup. Return the usable result or explain the limitation.")
         await delegate(role, task)
         work.repeated_source = None
@@ -866,19 +1456,21 @@ async def collaborate(question: str, table: RateTable, client: ChatCompletionCli
     try:
         for _ in range(min(24, 2 * budget + 6)):
             active_role = "coordinator"
-            # Leave out a tool that just repeated a lookup so the model can try another approach.
-            stalled_tool = work.repeated_source
-            available = {name: tool for name, tool in actions.items() if name != stalled_tool}
+            before = work.progress()
+            # Only identical requests are blocked. Corrected calls still need the same schema.
             messages = [SystemMessage(content=SHARED + "\n\n" + COORDINATOR),
                         UserMessage(content=work.state(), source="board")]
-            calls = await work.request_action("coordinator", client, messages, list(available.values()), cancellation_token)
+            calls = await work.request_action("coordinator", client, messages, list(actions.values()), cancellation_token)
             try:
                 if not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], FunctionCall):
-                    raise ValueError("Choose exactly one of the available tools using its schema.")
+                    raise ValueError("Return one JSON object with keys tool and arguments matching an available schema.")
                 call = calls[0]
                 if call.name == "assign":
-                    assignment = await selector.run_json(json.loads(call.arguments), cancellation_token=cancellation_token)
+                    work.last_failure = None
+                    assignment = await selector.run_json(tool_arguments(selector, call.arguments), cancellation_token=cancellation_token)
             except (TypeError, ValueError) as exc:
+                if isinstance(calls, list) and len(calls) == 1 and isinstance(calls[0], FunctionCall):
+                    work.last_failure = (calls[0].name, calls[0].arguments, str(exc))
                 work.record("coordinator", "assignment_error", str(exc))
                 if work.approved:
                     try:
@@ -899,20 +1491,56 @@ async def collaborate(question: str, table: RateTable, client: ChatCompletionCli
                 invalid_actions = 0
                 await delegate(assignment.role, assignment.task)
             else:
-                result, error = await work.execute(call, available, cancellation_token)
-                if call.name == stalled_tool:
-                    work.repeated_source = stalled_tool
+                result, error = await work.execute(call, actions, cancellation_token)
                 if call.name != "reply" or error:
                     work.record("coordinator", call.name, f"Tool error: {result}" if error else result)
-                invalid_actions = 0
+                # Give a failed action a correction turn. Repeated requests have their own stall counter.
+                invalid_actions = invalid_actions + 1 if error and not work.repeated_source else 0
                 # Submitting a draft starts review. Approval is a separate step before delivery.
                 if call.name == "finish" and work.draft and not error:
-                    await delegate("evaluation", "Review the draft against the declared intent and cited evidence. "
+                    await delegate("evaluation", "Review the draft against the original request and cited evidence. "
                                    "Endorse the corrected wording if supported, or post the specific gap to repair.")
                     if not work.approved:
                         work.completion_gap = "Evaluation did not endorse the draft. Address its feedback and submit a revision."
+            if work.answer is not None:
+                break
+            repeated_turns = repeated_turns + 1 if work.repeated_source or before == work.progress() else 0
+            stalled = work.repeated_source or repeated_turns >= 2 or invalid_actions >= 2
+            if (stalled and work.require_review and work.last_failure
+                    and work.last_failure[0] in RATE_LOOKUPS | {"read_rows"} and work.view and not work.view_ref
+                    and work.source_reads < work.budget):
+                # A failed model action can be repaired from a fully resolved selection.
+                # Give Evaluation the actual data instead of delegating the same failing lookup.
+                baseline = await asyncio.to_thread(work.read_view)
+                if work.answer:
+                    break
+                work.record("query", "indicator_series", baseline)
+                work.last_failure = None
+                invalid_actions = 0
+            elif stalled and work.require_review and work.missing_reference_table():
+                # Provide evidence for review without deciding whether it answers the request.
+                baseline = await asyncio.to_thread(work.facility_report, work.named_homes, tuple(table.titles), None)
+                work.record("query", "indicator_table", baseline)
+                work.last_failure = None
+                invalid_actions = 0
+            elif invalid_actions >= 2 and not await recover_stall():
+                break
+            if active_role != "evaluation" and work.needs_review(before[0], last_review, repeated_turns):
+                last_review = tuple(work.findings)
+                review_start = len(work.posts)
+                await delegate("evaluation", "Check the original request against the available evidence now. "
+                               "Synthesize and endorse a direct answer if supported. Otherwise post the exact gap.")
+                repeated_turns = 0
+                if not work.approved:
+                    # If the reviewer exhausted its retries without feedback, preserve a
+                    # calculation as partial instead of sending the same lookup around again.
+                    feedback = any(p.author == "evaluation" and p.tool == "post" for p in work.posts[review_start:])
+                    if not feedback and any(f.summary for f in work.findings.values()):
+                        review_failed = True
+                        break
+                    work.completion_gap = "Address Evaluation's latest feedback before requesting further review."
             # Try to publish the reviewed answer. Interaction can supply a missing deliverable.
-            if work.intent and work.approved and work.answer is None:
+            if (work.intent or work.require_review) and work.approved and work.answer is None:
                 try:
                     work.record("interaction", "publish", work.publish())
                 except ValueError as pending:
@@ -922,7 +1550,6 @@ async def collaborate(question: str, table: RateTable, client: ChatCompletionCli
                         await delegate("interaction", f"Complete delivery of the reviewed answer. {issue}")
             if work.answer is not None:
                 break
-            repeated_turns = repeated_turns + 1 if work.repeated_source else 0
             if repeated_turns >= 2 and not await recover_stall():
                 break
             if work.answer is not None:
@@ -942,11 +1569,15 @@ async def collaborate(question: str, table: RateTable, client: ChatCompletionCli
         # Do not expose request headers, credentials or raw provider bodies to the reader.
         diagnostic = f"{reason} ({detail})"
         work.record(active_role, "model_unavailable", diagnostic)
-        work.answer = Answer("insufficient", "Please try this question again in a moment.")
+        if not any(f.report or f.summary or f.rows for f in work.findings.values()):
+            work.answer = Answer("insufficient", "Please try this question again in a moment.")
     finally:
+        await asyncio.to_thread(work.database.close)
         await runtime.close()
     if work.answer is None:
-        if repeated_turns >= 2:
+        if review_failed:
+            reason = "evaluation returned neither an approval nor a gap"
+        elif repeated_turns >= 2:
             reason = "the agent repeated a source request without advancing the evidence"
         elif invalid_actions >= 2:
             reason = "the agent could not select a valid action"
@@ -962,19 +1593,25 @@ async def collaborate(question: str, table: RateTable, client: ChatCompletionCli
             work.record("interaction", "publish", work.publish())
         except ValueError as pending:
             work.record("interaction", "report_gap", work.deliver(f"{wording}\n\n{pending}", refs, None, "partial"))
-    if work.answer is None and work.intent:
-        usable = [ref for ref, finding in work.findings.items() if finding.report and finding.report.rows]
-        if usable:
-            ref = usable[-1]
-            wording = work.findings[ref].report.summary
+    if work.answer is None and (work.intent or work.require_review):
+        # Preserve a supported calculation even if the model never produced an approved draft.
+        # Reject unrelated reports and keep the result visibly partial.
+        candidates = []
+        for ref, finding in work.findings.items():
+            if not finding.summary and not (finding.report and finding.report.rows) and not finding.rows:
+                continue
             try:
                 work.check_evidence([ref])
-            except ValueError as pending:
-                gap = str(pending)
-            else:
-                gap = work.completion_gap or "The agent could not finish reviewing the requested interpretation."
+            except ValueError:
+                continue
+            candidates.append((ref, finding))
+        if candidates:
+            ref, finding = max(candidates, key=lambda item: (bool(item[1].summary), bool(item[1].report)))
+            wording = finding.summary or (finding.report.summary if finding.report else
+                       f"The lookup returned {len(finding.rows)} rows shown in Evidence. "
+                       "The requested conclusion could not be verified.")
             graph = work.graph[1] if work.graph and work.graph[0] == ref else None
-            work.record("interaction", "report_gap", work.deliver(f"{wording}\n\n{gap}", [ref], graph, "partial"))
+            work.record("interaction", "report_gap", work.deliver(wording, [ref], graph, "partial", incomplete_review=True))
     answer = work.answer or Answer("insufficient", "The agents could not verify a complete answer within this run.")
     work.add_post(Post(author="interaction", content=answer))
     return Board(posts=tuple(work.posts), max_queries=budget, source_reads=work.source_reads, route=work.route,

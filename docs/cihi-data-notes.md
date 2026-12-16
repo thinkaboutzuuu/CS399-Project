@@ -19,11 +19,13 @@ The reduced workbook drops auxiliary columns with at least one blank, dash, `Not
 - Statistical and performance detail includes both confidence interval limits, Statistically different, Performance trend, Performance comparison, and Top results.
 - Coverage and notes include Data coverage, Data notes, and Trend note.
 
+Both workbooks can drive the same dashboard. The two instance commands and recording paths are in the [comparison instructions](../README.md#compare-the-ltc-datasets).
+
 ## Full CIHI export
 
 The original local export at `data/cihi.csv` contains **1,734,089 data rows**, **34 source columns**, and **122 distinct indicator names**. It covers multiple health topics, including hospital care, organ transplants, and long-term care. The LTC comparison workbooks preserve source order within each tab and retain repeated records from the export.
 
-The dashboard, command-line tools, and mediator read the original CSV, which preserves the source record numbers used in handoff citations. The dashboard and agent CLI use [the bundled sample](../data/synthetic_rates.csv) when the original export is absent.
+The separate mediator and handoff demo uses the original CSV for national rates and source record numbers. The dashboard and agent CLI default to the baseline workbook and use [the bundled sample](../data/synthetic_rates.csv) when that workbook is absent.
 
 ## Coverage and data quality
 

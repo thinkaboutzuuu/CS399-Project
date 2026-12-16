@@ -1,6 +1,6 @@
 # Blackboard agents for CIHI questions
 
-A user gives three Microsoft AutoGen Core agents a question. They share findings on a public blackboard and can return a sourced explanation, a quantitative answer with a chart, or a focused question about a missing detail. Their default source is the `data/cihi.csv`. The bundled `data/synthetic_rates.csv` provides a small example on checkouts without the export.
+A user gives three Microsoft AutoGen Core agents a question. They share findings on a public blackboard and can return a sourced explanation, a quantitative answer with a chart, or a focused question about a missing detail. Their default source is `data/cihi_ltc_with_hl.xlsx`. The bundled `data/synthetic_rates.csv` provides a small example on checkouts without the workbook. [Run the two dataset variants](../README.md#compare-the-ltc-datasets)
 
 With CIHI data, the agents can also explain a long-term care indicator to a family. For example, “Residents seem weaker. How do I explain our worsened number?” selects physical functioning as a possible match. The Query Agent retrieves the published indicator definition, Evaluation checks that it matches the requested measure, and Interaction drafts wording the user can say to the family. The answer identifies a match inferred from everyday wording and cites the CIHI definition. It explains what a group's rate can say and directs individual questions to the resident's own assessments. An unspecified “worsened” score can refer to several measures and prompts a clarification. These explanations run locally and require no API key.
 
@@ -29,7 +29,7 @@ python -m initial_design "Show the antipsychotic use rate trend from 2021 to 202
 python -m initial_design --max-queries 1 --trace
 ```
 
-With `COHERE_API_KEY` set, the normal launcher uses a model-driven team. Run `./run.sh --live` to enter the key at a hidden prompt instead. Select a tool-capable model with `COHERE_MODEL`. Cohere receives the question, shared notes, and the selected source results. Python reads the CSV and creates graphs locally. With no key, or with `--offline`, local rules handle common requests. No key is needed for the Ontario pain example.
+With `GEMINI_API_KEY` set, the normal launcher uses Gemini. Run `./run.sh --live` to enter the key at a hidden prompt. Set `GEMINI_MODEL` to choose another model or pass `--provider cohere` to use Cohere. The selected provider receives the question, shared notes, and the selected source results. Python reads the local dataset and creates graphs locally. With no key, or with `--offline`, local rules handle common requests. [Create a Gemini key and load it in Terminal](../README.md#2-create-and-load-a-gemini-api-key)
 
 ```sh
 python -m initial_design --live --trace "Did the falls rate fall consistently from 2021 through 2024?"
@@ -49,7 +49,7 @@ Try one of these questions in `query.in`. A trend without dates uses the availab
 | Does the falls rate look random from 2021 to 2024? | Unconnected points by year | Inspect the observed spread. Testing randomness requires additional statistical assumptions. |
 | What was the falls rate in 2024–2025? | Sequential 100-dot grid | Read the exact percentage and its share of the grid. Each dot encodes one percentage point, with a partial fill for a fractional point. |
 
-In model-driven runs, Interaction chooses whether to plot and which visual encoding suits the question. Its drawing tool takes a source evidence ID and chart type. For raw CSV rows it also takes the names of two retrieved columns. Matplotlib uses the observations already on the board. The filename comes from the completed file write. `--graph-dir DIRECTORY` selects a different destination.
+In model-driven runs, the coordinator or Interaction chooses the visual encoding. The drawing tool takes a source evidence ID and chart type. For raw rows it also takes the names of two retrieved columns. Matplotlib uses the observations already on the board. The filename comes from the completed file write. `--graph-dir DIRECTORY` selects a different destination.
 
 The chart rules apply three findings from experimental research.
 
@@ -71,11 +71,33 @@ The central design choice is that an agent can see *why* another lookup was requ
 
 ## Blackboard and control unit
 
-`deliberation.py` implements the model-driven control unit. At each scheduling decision it shows the model the user’s original question, role descriptions, remaining source reads, and public record of findings and feedback. The model calls `assign` with a contributor and an objective. That contributor sees the same board, chooses its own tools, receives the actual results, and can take another action or yield. The next assignment is decided afresh. Query can discover indicators and places, look up one or two published rates, retrieve official definitions, or select columns and filter rows in the full CSV, including measures outside the long-term care rate index.
+`deliberation.py` implements the model-driven control unit. The coordinator records the intended outcome, evidence scope, and deliverables, then uses tools or assigns unresolved work to a contributor. These scope choices can include all published indicators, multiple fiscal years, and a peer group. Query can retrieve a multi-indicator time series or peer comparison in one lookup. Contributors see the same board and can act on tool feedback. Repeated requests return the existing evidence ID or the prior error.
 
-Evaluation can post a specific evidence gap or endorse a conclusion with source IDs. Interaction can draw from those observations, publish the reviewed answer and evidence, or ask for a missing detail. The trace records assignments and tool results. Each run owns its own board and has bounded scheduling and source reads. An unsuccessful model run can still return a supported answer from the local tools. The local path in `agents.py` uses a deterministic scheduler and defaults to two data lookups. The model-driven path defaults to eight.
+Completion checks reject insufficient evidence coverage, such as a single indicator for an overall assessment or two points for a trend. Evaluation checks whether the plan and draft answer the original request. Interaction can render missing artifacts and publish the reviewed result. The trace records the plan, assignments, and tool results. Each run owns its own board and has bounded scheduling and source reads. The model-driven path defaults to eight source reads and reserves two for local recovery. Provider diagnostics are available with `--trace`.
 
 The scheduling decision follows the linked implementation’s use of the current board and role descriptions. Attributed tool results serve as public messages, and Evaluation checks readiness against retrieved sources. This implementation uses the project's three AutoGen roles. [Reference scheduler](https://github.com/lightflow16/sde_project_bMAS/blob/b2c5bcc55333cac112d1df5c136910a335360fea/bMAS/control_unit/scheduler.py) · [Reference blackboard](https://github.com/lightflow16/sde_project_bMAS/blob/b2c5bcc55333cac112d1df5c136910a335360fea/bMAS/blackboard/blackboard.py) · [Reference experiment loop](https://github.com/lightflow16/sde_project_bMAS/blob/b2c5bcc55333cac112d1df5c136910a335360fea/bMAS/experiment_runner/run_experiment.py)
+
+## System prompts and their evaluation
+
+The live coordinator and contributors each receive a shared purpose and a short role-specific system message. The coordinator selects the next action after reading the current findings. It can finish the answer with evidence IDs or enlist Query, Evaluation, and Interaction when more evidence, review, or presentation is useful. For example, a family asking what a pain indicator means can receive a sourced explanation without identifying the home. Checking that home's reported percentage requires its identity. [System prompts](prompts.py)
+
+The role instructions describe what a successful contribution establishes and leave the method to the agent. Each indexed lookup reports the chart choices the renderer supports for those observations. Cohere and Gemini request JSON object output for tool selections. The app passes the tool schemas in a system message and the board and tool history in a user message. This avoids the native tool request that produced HTTP 422. The terminal logs the reason and request count if the workflow stops before publishing. [Cohere compatibility API](https://docs.cohere.com/docs/compatibility-api) · [Effective context engineering for AI agents](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents)
+
+Gemini selects tools through JSON actions because the shared tool-message format does not preserve Gemini's native tool-call signatures. The same Python tools execute and validate those actions. The peer comparison tool takes a named home and optional indicators and fiscal year. It computes medians and reporting counts from the active source when the model requests it.
+
+With `GEMINI_API_KEY` set, run the live prompt evaluation from the project root.
+
+```sh
+RUN_LIVE_INITIAL_DESIGN_TESTS=1 initial_design/.venv/bin/python -m unittest -v initial_design.test_system.BlackboardTests.test_live_council_and_family_prompts
+```
+
+For Cohere, load `COHERE_API_KEY` and run the same evaluation with its provider selected. [Cohere key and terminal setup](../README.md#run-live-with-cohere)
+
+```sh
+INITIAL_DESIGN_TEST_PROVIDER=cohere RUN_LIVE_INITIAL_DESIGN_TESTS=1 initial_design/.venv/bin/python -m unittest -v initial_design.test_system.BlackboardTests.test_live_council_and_family_prompts
+```
+
+It uses a small CIHI-format fixture with known values for Ontario, Canada and one facility. It checks the model's published conclusion separately from the evidence appended by Python, opens the council chart, and checks that the facility comparison and family explanation use text only. An offline fallback fails this evaluation. The standard suite also exercises native and HTTP 422 tool exchanges with scripted model responses.
 
 ## What counts as a trend
 

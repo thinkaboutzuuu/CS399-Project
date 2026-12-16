@@ -115,15 +115,19 @@ export default function Dashboard() {
         answer: data.answer.slice(0, 1600),
         graph: data.graph ?? '',
         status: data.status,
+        route: data.route ?? '',
         ...(context ? { context } : {}),
       };
+      // A verified coverage gap is a result the reader can follow up on.
+      const failed = data.status === 'insufficient' && data.route !== 'coverage';
       setConversation((previous) => ({
         history: [...previous.history, turn],
-        result: data.status === 'insufficient' && previous.result
-          ? previous.result : { ...data, question, contextTitle: context?.title },
+        result: failed && previous.result ? previous.result : { ...data, question, contextTitle: context?.title },
       }));
-      if (data.status !== 'insufficient') setSelectedCard(null);
-      else setError(data.summary);
+      if (!failed) {
+        setNotice(data.notice ?? '');
+        setSelectedCard(null);
+      } else setError(data.summary);
     } catch (err) {
       if (run.controller.signal.aborted) setNotice('Response stopped.');
       else setError(err.message);

@@ -23,10 +23,12 @@ from openpyxl import Workbook
 from PIL import Image
 
 from .agents import Answer, Evidence, Feedback, run
+from .analysis_tools import peer_population
 from .charts import _plot
 from .cihi import FALLS, NATIONAL_LTC_FILTERS, SAMPLE_PATH
 from .deliberation import Workspace
 from .family import Definition, ExplanationRequest, IMPROVED_FUNCTION, WORSENED_FUNCTION
+from .home_reports import compare_rates
 from .prompts import COORDINATOR, ROLES
 from .providers import DEFAULT_PROVIDER, api_key, check_provider, gemini_bad_request_reason
 from .trends import Query, RateTable, evaluate
@@ -109,7 +111,8 @@ class BlackboardTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(live["mode"], "model")
                 self.assertEqual(live["provider"], provider.capitalize())
                 self.assertEqual(live["evidence"], result["evidence"])
-                self.assertIn("more worsened pain", live["summary"])
+                self.assertIn("Experiencing worsened pain — 16.2% vs 12% peer median", live["summary"])
+                self.assertIn("4.2 percentage points above (less favorable)", live["summary"])
                 self.assertTrue(all(not call["tools"] for call in client.create_calls))
                 self.assertIn("lookup_peer_comparison", client.create_calls[2]["messages"][0].content)
                 self.assertIn("16.2", client.create_calls[5]["messages"][1].content)
@@ -342,6 +345,473 @@ class BlackboardTests(unittest.IsolatedAsyncioTestCase):
         workbook.save(path)
         return RateTable(path)
 
+    async def test_undated_rate_recovers_all_years_despite_single_year_model_calls(self):
+        import dashboard_server
+        table = self.scoped_workbook()
+        question = "What percentage of residents had falls at Baycrest?"
+        narrow = {"answer": "Only 10.1% in 2024.", "references": ["E1"]}
+        for tool, args in [
+            ("lookup_rates", {"metric": "falls", "place": "Baycrest", "year": 2024, "kind": "proportion"}),
+            ("indicator_table", {"places": ["Baycrest"], "year": 2024}),
+            ("read_rows", {"filters": {"Time frame": "2024–2025", "Indicator": "falls", "Place or organization": "Baycrest"}}),
+            ("indicator_series", {"places": ["Baycrest"], "start": 2024, "end": 2024}),
+        ]:
+            with self.subTest(tool=tool):
+                steps = [(tool, args), ("finish", narrow), ("endorse", narrow)]
+                client = model_replay([json.dumps({"tool": t, "arguments": a}) for t, a in steps])
+                with patch.object(dashboard_server, "build_client", return_value=client):
+                    result = await dashboard_server.ask(question, table, "test", provider="cohere", graph_dir=self.graph_dir)
+                self.assertEqual(result["route"], "indicator_series")
+                self.assertEqual(result["conclusion"]["value"], "10.1%")
+                self.assertEqual([r["values"][0] for r in result["evidence"]["rows"]], ["13.1", "12.1", "11.1", "10.1"])
+                self.assertIn("2021–2022", result["summary"])
+                self.assertNotIn("Only 10.1%", result["summary"])
+                self.assertTrue((self.graph_dir / result["graph"]).exists())
+
+        # The agent resolves a paraphrase absent from the local indicator aliases.
+        steps = [("lookup_rates", {"metric": "falls", "place": "Baycrest", "year": 2024}),
+                 ("finish", narrow), ("endorse", narrow)]
+        client = model_replay([json.dumps({"tool": t, "arguments": a}) for t, a in steps])
+        with patch.object(dashboard_server, "build_client", return_value=client):
+            result = await dashboard_server.ask("How often did people fall at Baycrest?", table, "test",
+                                                provider="gemini", graph_dir=self.graph_dir)
+        self.assertEqual(result["mode"], "model")
+        self.assertEqual(len(result["evidence"]["rows"]), 4)
+
+    async def test_reporting_windows_followups_and_sparse_rates(self):
+        import dashboard_server
+        table = self.scoped_workbook()
+        async def ask(text, **kwargs):
+            return await dashboard_server.ask(text, table, "", graph_dir=self.graph_dir, **kwargs)
+        for window, years in [
+            ("", [2021, 2022, 2023, 2024]), ("latest year", [2024]), ("in 2022–2023", [2022]),
+            ("from 2021 through 2023", [2021, 2022, 2023]), ("in 2021 and 2024 only", [2021, 2024]),
+            ("in the last two years", [2023, 2024]), ("since 2022", [2022, 2023, 2024]),
+            ("for the most recent fiscal year", [2024]), ("in 2021/22 and 2023/24", [2021, 2023]),
+        ]:
+            result = await ask(f"Show Baycrest's falls rate {window}. Text only.")
+            self.assertIsNone(result["graph"])
+            self.assertEqual([int(row["period"][-9:-5]) for row in result["evidence"]["rows"]], years, window)
+        step = await ask("What about York Care Centre?", history=({"question": "Baycrest falls in 2021 to 2023"},))
+        self.assertEqual(len(step["evidence"]["rows"]), 3)
+        follow = await ask("And in 2024?", history=({"question": "What about York Care Centre?",
+                                                    "resolvedQuestion": step["resolvedQuestion"]},))
+        self.assertEqual(follow["evidence"]["rows"][0]["values"], ["23.2"])
+        card = await ask("What about 2023?", history=({"question": "York Care Centre falls in 2022"},),
+                         context={"question": "Improved function at Baycrest"})
+        self.assertEqual(card["evidence"]["rows"][0]["values"], ["11.5"])
+        broad = await ask("And all indicators for all years?", history=({"question": "Baycrest falls in 2022"},))
+        self.assertEqual(len(broad["evidence"]["rows"]), 8)
+        bars = await ask("Chart falls at Baycrest in 2024.")
+        self.assertTrue((self.graph_dir / bars["graph"]).is_file())
+        baycrest = table.places.match("Baycrest")[0]
+        del table.locations[baycrest]["falls rate"][2022]
+        sparse = await ask("Falls rate at Baycrest?")
+        self.assertEqual(sparse["status"], "partial")
+        self.assertEqual(sparse["evidence"]["rows"][1]["values"], [None])
+        self.assertIn("unavailable", sparse["summary"])
+        self.assertEqual((await ask("Falls at Baycrest in 2022?"))["status"], "insufficient")
+        del table.locations[baycrest]["falls rate"][2024]
+        latest = await ask("Latest available falls rate at Baycrest?")
+        self.assertIn("2023–2024", latest["summary"])
+        self.assertEqual((await ask("Falls at Baycrest in 2024?"))["status"], "insufficient")
+
+    def test_custom_calculations_keep_their_own_scope(self):
+        from .facility_views import resolve_view
+        table = self.scoped_workbook()
+        for question in ["What is the average annual falls rate at Baycrest?",
+                         "Is there a correlation between falls and improved function at Baycrest?",
+                         "Rank homes by falls rate.", "What is the confidence interval for falls at Baycrest?"]:
+            self.assertIsNone(resolve_view(question, table), question)
+
+    async def test_unavailable_window_is_a_result_before_model_dispatch(self):
+        import dashboard_server
+        table = self.scoped_workbook()
+        metrics = ("experiencing pain in long-term care", "experiencing worsened pain in long-term care")
+        table.titles = {m: m.title() for m in metrics}
+        table.locations = {h: dict(zip(metrics, data.values())) for h, data in table.locations.items()}
+        question = "Has the quality of pain management in Baycrest improved between 2014 and 2017?"
+        for provider in ("cohere", "gemini"):
+            client = model_replay([])
+            posts = []
+            with patch.object(dashboard_server, "build_client", return_value=client):
+                result = await dashboard_server.ask(question, table, "test", provider=provider,
+                                                    graph_dir=self.graph_dir, trace=posts.append)
+            self.assertEqual(len(client.create_calls), 0)
+            self.assertEqual([p.tool for p in posts], [None, "coverage", None])
+            self.assertEqual((result["route"], result["status"], result["mode"]), ("coverage", "insufficient", "offline"))
+            self.assertIsNone(result["graph"])
+            self.assertIsNone(result["conclusion"])
+            self.assertIn(table.filename, result["evidenceText"])
+            for phrase in ["Baycrest", "experiencing pain", "experiencing worsened pain", "2014–2015",
+                           "2017–2018", "2021–2022 through 2024–2025", "cannot show whether"]:
+                self.assertIn(phrase, result["summary"])
+            self.assertNotIn("%", result["answer"])
+        offline = await dashboard_server.ask(question, table, "", graph_dir=self.graph_dir)
+        self.assertEqual(offline["answer"], result["answer"])
+        turn = {k: result[k] for k in ("route", "status", "resolvedQuestion", "answer")}
+        follow = await dashboard_server.ask("Show the available years instead.", table, "",
+                                            history=({"question": question, **turn},), graph_dir=self.graph_dir)
+        self.assertEqual(follow["status"], "accepted")
+        self.assertEqual(len(follow["evidence"]["rows"]), 8)
+
+    async def test_chart_failure_keeps_the_dashboard_table(self):
+        import dashboard_server
+        with patch("initial_design.deliberation.save_indicator_series", side_effect=OSError("disk full")):
+            result = await dashboard_server.ask("Falls at Baycrest?", self.scoped_workbook(), "",
+                                                graph_dir=self.graph_dir)
+        self.assertEqual(result["status"], "partial")
+        self.assertIsNone(result["graph"])
+        self.assertIn("chart could not be created", result["summary"])
+        self.assertEqual(len(result["evidence"]["rows"]), 4)
+
+    async def test_provider_failure_keeps_sql_rows_and_accepts_wrapped_call(self):
+        import dashboard_server
+        action = [{"tool": "run_sql", "arguments": {"sql": "SELECT count(*) AS records FROM rates", "limit": None}}]
+        client = model_replay([])
+        client.create = AsyncMock(side_effect=[
+            CreateResult(finish_reason="stop", usage=RequestUsage(0, 0), cached=False,
+                         content=json.dumps(json.dumps(action))),
+            RateLimitError("limited", response=SimpleNamespace(request=None, headers={}, status_code=429), body=None),
+        ])
+        with patch.object(dashboard_server, "build_client", return_value=client):
+            result = await dashboard_server.ask("Count all reported entries.", self.scoped_workbook(),
+                                                "test", provider="cohere", graph_dir=self.graph_dir)
+        self.assertEqual(result["status"], "partial")
+        self.assertIn("24", result["evidenceText"])
+        self.assertIn("incomplete", result["summary"])
+
+    async def test_coverage_uses_selected_observations_and_preserves_partial_windows(self):
+        import dashboard_server
+        table = self.scoped_workbook()
+        bay = table.places.match("Baycrest")[0]
+        del table.locations[bay]["falls rate"][2022]
+        for window in ("in 2022", "since 2028", "through 2019", "in 2018 and 2026 only"):
+            with self.subTest(window=window):
+                board = await self.ask(f"Falls at Baycrest {window}?", table, client=model_replay([]), provider="cohere")
+                self.assertEqual((board.route, board.query_count), ("coverage", 1))
+                self.assertIn("2021–2022, 2023–2024, 2024–2025", board.latest(Answer).text)
+        single = await dashboard_server.ask("Falls at Baycrest from 2019 to 2021?", table, "", graph_dir=self.graph_dir)
+        self.assertEqual(single["status"], "partial")
+        self.assertIn("A change cannot be assessed", single["summary"])
+        self.assertEqual([r["values"][0] for r in single["evidence"]["rows"]], [None, None, "13.1"])
+
+        # The model guesses an unrelated period. Only the reader's actual dates constrain the comparison.
+        draft = {"answer": "The full period improved.", "references": ["E1"]}
+        steps = [("indicator_series", {"places": ["Baycrest"], "start": 2014, "end": 2017}),
+                 ("finish", draft), ("endorse", draft)]
+        client = model_replay([json.dumps({"tool": t, "arguments": a}) for t, a in steps])
+        with patch.object(dashboard_server, "build_client", return_value=client):
+            partial = await dashboard_server.ask("Falls at Baycrest from 2020 to 2024?", table, "test",
+                                                 provider="cohere", graph_dir=self.graph_dir)
+        self.assertEqual((partial["mode"], partial["status"]), ("model", "partial"))
+        self.assertIn("The full period cannot be compared", partial["summary"])
+        self.assertNotIn("The full period improved", partial["summary"])
+        self.assertIn("from 2021–2022 to 2024–2025", partial["summary"])
+        self.assertTrue((self.graph_dir / partial["graph"]).is_file())
+
+    async def test_unavailable_after_agent_resolves_an_indicator(self):
+        table = self.scoped_workbook()
+        client = model_replay([json.dumps({"tool": "indicator_series",
+                                          "arguments": {"places": ["Baycrest"], "metrics": ["falls"]}})])
+        self.addAsyncCleanup(client.close)
+        board = await self.ask("How often did people fall at Baycrest in 2015?", table, client=client, provider="cohere")
+        self.assertEqual((board.route, board.query_count), ("coverage", 1))
+        self.assertEqual(len(client.create_calls), 1)
+        self.assertIn("2015–2016", board.latest(Answer).text)
+        self.assertFalse(any(p.tool in {"assign", "local_recovery", "model_incomplete"} for p in board.posts))
+
+    async def test_repeated_invalid_lookup_recovers_the_resolved_selection(self):
+        table = self.scoped_workbook()
+        bad = ("indicator_series", {"wrong_argument": "Baycrest"})
+        steps = [bad, bad, ("endorse", {"answer": "Checked the table.", "references": ["E1"]})]
+        client = model_replay([json.dumps({"tool": t, "arguments": a}) for t, a in steps])
+        self.addAsyncCleanup(client.close)
+        board = await self.ask("Falls at Baycrest from 2021 to 2023?", table, client=client, provider="cohere")
+        self.assertEqual((board.query_count, board.route), (1, "indicator_series"))
+        self.assertEqual(board.latest(Answer).status, "accepted")
+        self.assertIn("2021–2022", board.latest(Answer).text)
+        self.assertNotIn("2024–2025", board.latest(Answer).text)
+        self.assertIn(ROLES["evaluation"], client.create_calls[-1]["messages"][0].content)
+
+    async def test_unavailable_window_for_aggregate_does_not_fall_back_to_current_data(self):
+        call = {"tool": "analyze_rates", "arguments": {"metrics": ["falls"], "year": 2024}}
+        client = model_replay([json.dumps(call)])
+        self.addAsyncCleanup(client.close)
+        board = await self.ask("Which homes had the highest falls rates in 2015?", self.scoped_workbook(),
+                               client=client, provider="cohere")
+        self.assertEqual((board.route, board.query_count), ("coverage", 1))
+        self.assertIn("2015–2016", board.latest(Answer).text)
+        self.assertNotIn("%", board.latest(Answer).text)
+
+    async def test_unfixed_dimensions_expand_for_named_home_panels(self):
+        import dashboard_server
+        table = self.scoped_workbook()
+        for question, rows, columns in [
+            ("How is Baycrest doing?", 8, 1),
+            ("Compare Baycrest and York Care Centre.", 8, 2),
+            ("Compare falls for Baycrest and York Care Centre.", 4, 2),
+            ("How does Baycrest compare against its peers for falls?", 4, 2),
+            ("Show all the indicators at Baycrest in 2022.", 2, 1),
+        ]:
+            with self.subTest(question=question):
+                result = await dashboard_server.ask(question, table, "", graph_dir=self.graph_dir)
+                self.assertEqual(len(result["evidence"]["rows"]), rows)
+                self.assertEqual(len(result["evidence"]["series"]), columns)
+
+    async def test_full_overlap_survives_ties_wrong_peer_flag_and_repeated_lookup(self):
+        import dashboard_server
+
+        table = self.scoped_workbook()
+        work = Workspace("Which homes lead both measures?", table, self.graph_dir, 4, (), None, "cohere")
+        york = work.facility("York Care Centre")
+        table.locations[york]["falls rate"][2024] = Decimal("10.1")
+        ranking = {"metrics": ["falls rate", IMPROVED_FUNCTION], "limit": 1, "order": "favorable"}
+        work.analyze_rates(**ranking)
+        result = work.findings["E1"].data
+        # Alphabetical tie breaking hides York from the first displayed falls row.
+        self.assertEqual(result["rows"][0]["Place or organization"], "Baycrest (Ont.)")
+        self.assertEqual(result["overlap"]["first_on_every_measure"], [york.name])
+        self.assertEqual(result["overlap"]["groups_with_all_measures"], 3)
+        steps = [
+            ("set_intent", {"goal": work.question, "peer_comparison": True,
+                            "indicators": ranking["metrics"], "time_scope": "same_period"}),
+            ("analyze_rates", ranking),
+            ("analyze_rates", ranking),
+            ("endorse", {"answer": "York Care Centre ranked first on both measures.", "references": ["E1"]}),
+        ]
+        client = model_replay([json.dumps({"tool": name, "arguments": args}) for name, args in steps])
+        with patch.object(dashboard_server, "build_client", return_value=client):
+            result = await dashboard_server.ask(work.question, table, "test", provider="cohere")
+        self.assertEqual(result["status"], "accepted")
+        self.assertIn("York Care Centre", result["summary"])
+        schemas = json.loads(client.create_calls[0]["messages"][0].content.split("Available tool schemas follow.")[-1])
+        plan = next(tool for tool in schemas if tool["name"] == "set_intent")
+        self.assertEqual(set(plan["parameters"]["properties"]), {"goal", "criteria", "deliverables"})
+        self.assertIn(ROLES["evaluation"], client.create_calls[-1]["messages"][0].content)
+        self.assertEqual(len(client.create_calls), 4)
+
+    async def test_sql_analysis_role_can_repair_and_synthesize_without_intent(self):
+        import dashboard_server
+
+        sql = """WITH annual AS (
+            SELECT place, year, rate - lag(rate) OVER (PARTITION BY place ORDER BY year) AS change
+            FROM rates WHERE metric = 'falls rate'
+        ) SELECT year, count(*) AS homes, round(avg(change), 2) AS avg_change
+          FROM annual WHERE change IS NOT NULL GROUP BY year ORDER BY year"""
+        wording = "Across the three homes, falls declined by an average of one percentage point each year."
+        steps = [
+            ("assign", {"role": "analysis", "task": "Calculate the average annual change by year."}),
+            ("run_sql", {"sql": "SELECT incorrect_column FROM rates"}),
+            ("run_sql", {"sql": sql}),
+            ("post", {"message": "E1 contains three annual changes."}),
+            ("finish", {"answer": wording, "references": ["E1"]}),
+            ("endorse", {"answer": wording, "references": ["E1"]}),
+        ]
+        client = model_replay([json.dumps({"tool": name, "arguments": args}) for name, args in steps])
+        with patch.object(dashboard_server, "build_client", return_value=client):
+            result = await dashboard_server.ask("How did falls change each year across homes?",
+                                                self.scoped_workbook(), "test", provider="gemini")
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(result["route"], "analysis")
+        self.assertIn("no such column", client.create_calls[2]["messages"][1].content)
+        self.assertIn("2024 | 3 | -1.0", result["evidenceText"])
+        self.assertIn(ROLES["evaluation"], client.create_calls[-1]["messages"][0].content)
+
+    async def test_sql_rejects_unapproved_operations_and_retains_worksheet(self):
+        from .data_workspace import open_workspace, select_rows
+
+        db = open_workspace(self.scoped_workbook())
+        self.addCleanup(db.close)
+        for sql in ["DELETE FROM rates", "WITH t AS (SELECT 1) DELETE FROM rates",
+                    "SELECT 42 AS answer", "SELECT * FROM sqlite_master", "SELECT load_extension('x') FROM rates",
+                    "SELECT * FROM rates; DROP TABLE worksheet", "ATTACH DATABASE ':memory:' AS extra"]:
+            with self.subTest(sql=sql), self.assertRaises(ValueError):
+                select_rows(db, sql, 5)
+        rows, truncated = select_rows(db, 'SELECT DISTINCT "Place or organization" FROM worksheet', 2)
+        self.assertTrue(truncated)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(select_rows(db, 'SELECT count(*) AS n FROM rates', 5)[0], [{"n": "24"}])
+
+    async def test_unsupported_repeated_review_preserves_calculation_instead_of_last_report(self):
+        import dashboard_server
+
+        steps = [
+            ("analyze_rates", {"metric": "falls rate", "order": "favorable", "limit": 1}),
+            ("indicator_table", {"series": ["Baycrest", "York Care Centre"]}),
+            ("post", {"message": "Please check the requested criterion."}),
+            ("indicator_table", {"places": ["Baycrest", "York Care Centre"]}),
+            ("indicator_table", {"places": ["Baycrest", "York Care Centre"]}),
+        ]
+        client = model_replay([json.dumps({"tool": name, "arguments": args}) for name, args in steps])
+        with patch.object(dashboard_server, "build_client", return_value=client):
+            result = await dashboard_server.ask("Which home has the lowest falls rate?",
+                                                self.scoped_workbook(), "test", provider="cohere")
+        self.assertEqual(result["status"], "partial")
+        self.assertIn("Baycrest", result["summary"])
+        self.assertIn("10.1%", result["summary"])
+        self.assertNotIn("Improved Physical Functioning", result["answer"])
+
+    async def test_rankings_recover_and_publish_in_json_mode(self):
+        import dashboard_server
+
+        question = "Which facilities have the lowest falls rates?"
+        wording = "Baycrest had the lowest reported rate at 10.1% across three homes in 2024–2025."
+        steps = [
+            ("set_intent", {"goal": "Rank facility falls rates", "deliverables": ["answer", "table"],
+                            "indicators": ["falls rate"]}),
+            ("catalog", {"search": "missing facility name"}),
+            ("catalog", {"search": "missing facility name"}),
+            ("catalog", {"search": "falls"}),
+            ("assign", {"role": "query", "task": "Rank all reporting facilities."}),
+            ("analyze_rates", {"metric": "falls rate", "order": "favorable", "limit": 1}),
+            ("post", {"message": "E2 ranks the complete cohort."}),
+            ("finish", {"answer": wording, "references": "E2"}),
+            ("endorse", {"answer": wording, "references": ["E2"]}),
+        ]
+        client = model_replay([json.dumps({"tool": name, "arguments": args}) for name, args in steps])
+        with patch.object(dashboard_server, "build_client", return_value=client):
+            result = await dashboard_server.ask(question, self.scoped_workbook(), "test", provider="cohere")
+        self.assertEqual(result["status"], "accepted")
+        self.assertIn("Showing 1 of 3", result["answer"])
+        self.assertIn("10.1", result["answer"])
+        self.assertIn('"name": "catalog"', client.create_calls[3]["messages"][0].content)
+        self.assertNotIn('"name": "catalog"', client.create_calls[-1]["messages"][0].content)
+        self.assertNotIn('"tool":"catalog"', client.create_calls[-1]["messages"][0].content)
+        self.assertIn("missing facility name", client.create_calls[2]["messages"][1].content)
+
+    async def test_analysis_groups_bounds_missing_and_ties(self):
+        table = self.scoped_workbook()
+        work = Workspace("Rank facilities", table, self.graph_dir, 6, (), None, "cohere")
+        tools = work.tools("query")
+
+        async def analyze(**arguments):
+            call = model_action("analyze_rates", **arguments).content[0]
+            result, error = await work.execute(call, tools, CancellationToken())
+            self.assertFalse(error, result)
+            return json.loads(result.partition("] ")[2])
+
+        result = await analyze(metric="falls rate", group_by="province", statistic="median",
+                               minimum=10.1, maximum=19.2, year=2024)
+        self.assertEqual(len(result["rows"]), 1)
+        self.assertEqual(float(result["rows"][0]["median"]), 14.65)
+        self.assertEqual(result["coverage"]["falls rate"]["included"], 2)
+        winner = await analyze(metrics=[IMPROVED_FUNCTION], order="favorable", limit=1)
+        self.assertEqual(winner["rows"][0]["Place or organization"], "York Care Centre (N.B.)")
+        rates = table.locations
+        del rates[work.facility("York Care Centre")]["falls rate"][2024]
+        rates[work.facility("Northern Peer")]["falls rate"][2024] = Decimal("10.1")
+        tied = await analyze(metrics=["falls rate"], order="ascending", limit=1)
+        counts = tied["coverage"]["falls rate"]
+        self.assertEqual((counts["reported"], counts["missing"], counts["additional_ties_at_cutoff"]), (2, 1, 1))
+        self.assertEqual(tied["filters"]["year"], 2024)
+
+    async def test_catalog_retry_keeps_tool_and_changes_search(self):
+        work = Workspace("Find homes", self.scoped_workbook(), self.graph_dir, 3, (), None, "cohere")
+        tools = work.tools("coordinator")
+        for search in ("unpublished facility name", "unpublished facility name", "Baycrest"):
+            call = model_action("catalog", search=search).content[0]
+            result, error = await work.execute(call, tools, CancellationToken())
+            self.assertEqual(error, search != "Baycrest")
+        self.assertIn("Baycrest (Ont.)", result)
+        self.assertEqual(len(work.findings), 1)
+
+    async def test_json_tool_feedback_and_selection_recovery(self):
+        table = self.scoped_workbook()
+        for provider in ("cohere", "gemini"):
+            work = Workspace("Compare falls", table, self.graph_dir, 2, (), None, provider)
+            tools = work.tools("coordinator")
+            client = model_replay([
+                json.dumps({"tool": "read_rows", "arguments": {"home_name": "Baycrest"}}),
+                json.dumps({"tool": "read_rows", "arguments": {
+                    "place": "Baycrest", "metric": "falls rate", "year": 2024}}),
+            ])
+            self.addAsyncCleanup(client.close)
+            for failed in (True, False):
+                messages = [SystemMessage(content=COORDINATOR), UserMessage(content=work.state(), source="board")]
+                call, = await work.request_action("coordinator", client, messages, list(tools.values()))
+                output, error = await work.execute(call, tools, CancellationToken())
+                self.assertEqual(error, failed, output)
+                work.record("coordinator", call.name, output)
+            system, board = client.create_calls[1]["messages"]
+            self.assertIn("parameters.properties", system.content)
+            self.assertIn("home_name", board.content)
+            self.assertIn("Allowed keys", board.content)
+            self.assertEqual(work.source_reads, 1)
+            self.assertEqual([row["Metric value"] for row in work.findings["E1"].rows], ["10.1"])
+
+    async def test_selectors_preserve_scope_and_reject_conflicts(self):
+        work = Workspace("Compare homes", self.scoped_workbook(), self.graph_dir, 3, (), None, "cohere")
+        tools = work.tools("query")
+        names = ["Baycrest", "York Care Centre"]
+        for action, diagnostic in [
+            (model_action("lookup_rates", places=names, metrics=["falls"]), "needs one place"),
+            (model_action("indicator_table", metrics=["falls"]), "missing required keys ['places']"),
+            (model_action("read_rows", places=names, filters={"Place or organization": "Baycrest"}), "twice"),
+        ]:
+            result, error = await work.execute(action.content[0], tools, CancellationToken())
+            self.assertTrue(error)
+            self.assertIn(diagnostic, result)
+        self.assertEqual(work.source_reads, 0)
+        call = model_action("read_rows", places=names, indicators=["falls rate"], year=2024)
+        output, error = await work.execute(call.content[0], tools, CancellationToken())
+        self.assertFalse(error, output)
+        self.assertEqual({row["Metric value"] for row in work.findings["E1"].rows}, {"10.1", "23.2"})
+
+        call = model_action("read_rows", places=names, latest_common=False)
+        output, error = await work.execute(call.content[0], tools, CancellationToken())
+        self.assertFalse(error, output)
+        self.assertEqual(len(work.findings["E2"].rows), 16)
+        self.assertFalse(work.findings["E2"].truncated)
+        call = model_action("lookup_rates", places=["Baycrest"], metrics=["falls rate"], year=2024)
+        output, error = await work.execute(call.content[0], tools, CancellationToken())
+        self.assertFalse(error, output)
+        self.assertEqual(work.findings["E3"].query.kind, "proportion")
+
+    async def test_unavailable_peer_year_recovers_with_one_direct_report(self):
+        question = "After accounting for resident characteristics, does Baycrest outperform York Care Centre?"
+        steps = [
+            ("lookup_peer_comparison", {"place": "Baycrest", "year": 2025}),
+            ("lookup_peer_comparison", {"place": "York Care Centre", "year": 2025}),
+            ("endorse", {"answer": "Baycrest reported fewer falls, while York had better improved function.",
+                         "references": ["E1"]}),
+        ]
+        client = model_replay([json.dumps({"tool": t, "arguments": args}) for t, args in steps])
+        self.addAsyncCleanup(client.close)
+        board = await self.ask(question, self.scoped_workbook(), client=client, provider="cohere")
+        self.assertEqual((board.query_count, board.route, board.latest(Answer).status), (1, "indicator_series", "accepted"))
+        self.assertEqual(len(client.create_calls), 3)
+        state = json.loads(client.create_calls[1]["messages"][1].content)
+        self.assertEqual(state["shared_fiscal_start_years_for_named_homes"], [2021, 2022, 2023, 2024])
+        self.assertEqual(state["evidence_ids"], ["E1"])
+        self.assertIsNone(state["correct_or_change_previous_action"])
+        report = next(p.content for p in board.posts if p.author == "query" and p.tool == "indicator_series")
+        self.assertEqual(report.labels, ["Baycrest (Ont.)", "York Care Centre (N.B.)"])
+        self.assertEqual(sorted({r.year for r in report.rows}), [2021, 2022, 2023, 2024])
+        self.assertIn(ROLES["evaluation"], client.create_calls[2]["messages"][0].content)
+        self.assertIn("2024–2025", board.latest(Answer).text)
+
+    async def test_unavailable_explicit_period_and_equivalent_report_requests(self):
+        work = Workspace("Compare Baycrest and York Care Centre for 2025–2026", self.scoped_workbook(),
+                         self.graph_dir, 4, (), None, "cohere")
+        for name in ("Baycrest", "York Care Centre"):
+            with self.assertRaisesRegex(ValueError, "Available fiscal start years"):
+                work.lookup_peer_comparison(name, year=2025)
+        self.assertEqual(work.source_reads, 0)
+        self.assertFalse(work.missing_reference_table())
+        work.lookup_peer_comparison("Baycrest")
+        duplicate = work.lookup_peer_comparison("Baycrest (Ont.)", year=2024, metrics=[IMPROVED_FUNCTION, "falls"])
+        self.assertIn("already returned E1", duplicate)
+        self.assertEqual(work.source_reads, 1)
+
+    def test_shared_year_requires_overlapping_measures(self):
+        table = self.scoped_workbook()
+        work = Workspace("Compare Northern Peer and York Care Centre", table, self.graph_dir, 3, (), None, "cohere")
+        del table.locations[work.facility("York Care Centre")]["falls rate"][2024]
+        del table.locations[work.facility("Northern Peer")][IMPROVED_FUNCTION.casefold()][2024]
+        work.indicator_table(["Northern Peer", "York Care Centre"])
+        self.assertEqual(work.findings["E1"].report.request.year, 2023)
+
     async def test_model_selects_indicator_tables_and_completes_from_existing_evidence(self):
         import dashboard_server
 
@@ -371,9 +841,12 @@ class BlackboardTests(unittest.IsolatedAsyncioTestCase):
                          ("finish", profile_answer), ("endorse", profile_answer)]
         profile_client = model_replay([json.dumps({"tool": tool, "arguments": args}) for tool, args in profile_steps])
         with patch.object(dashboard_server, "build_client", return_value=profile_client):
-            profile = await dashboard_server.ask("Give me the lay of the land for Baycrest.", table, "test", provider="cohere")
-        self.assertEqual((profile["mode"], profile["route"], profile["status"]), ("model", "indicator_table", "accepted"))
-        self.assertEqual(profile["summary"], "Baycrest reported two indicators.")
+            profile = await dashboard_server.ask("Give me the lay of the land for Baycrest.", table, "test",
+                                                 provider="cohere", graph_dir=self.graph_dir)
+        self.assertEqual((profile["mode"], profile["route"], profile["status"]), ("model", "indicator_series", "accepted"))
+        self.assertEqual(len(profile["evidence"]["rows"]), 8)
+        self.assertIn("2021–2022", profile["summary"])
+        self.assertIn("2024–2025", profile["summary"])
         self.assertEqual(profile["evidence"]["series"], ["Baycrest (Ont.)"])
 
         wrong_search = {"search": "unpublished facility name"}
@@ -387,12 +860,12 @@ class BlackboardTests(unittest.IsolatedAsyncioTestCase):
         ]
         recovering = model_replay([json.dumps({"tool": tool, "arguments": args}) for tool, args in steps])
         with patch.object(dashboard_server, "build_client", return_value=recovering):
-            result = await dashboard_server.ask(question, table, "test", provider="cohere")
+            result = await dashboard_server.ask(question, table, "test", provider="cohere", graph_dir=self.graph_dir)
         self.assertEqual((result["mode"], result["status"]), ("model", "accepted"))
         self.assertEqual(result["evidence"]["series"], ["Baycrest (Ont.)", "York Care Centre (N.B.)"])
         recovery_prompt = recovering.create_calls[3]["messages"]
-        self.assertNotIn('"name": "catalog"', recovery_prompt[0].content)
-        state = json.loads(json.loads(recovery_prompt[1].content)[0]["content"])
+        self.assertIn('"name": "catalog"', recovery_prompt[0].content)
+        state = json.loads(recovery_prompt[1].content)
         self.assertEqual([place["name"] for place in state["published_place_matches_in_request"]],
                          ["Baycrest (Ont.)", "York Care Centre (N.B.)"])
         self.assertFalse(state["evidence_ids"])
@@ -429,6 +902,152 @@ class BlackboardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(board.route, "indicator_series")
         self.assertTrue(Path(board.latest(Answer).graph.filename).is_file())
 
+    def test_comparison_sign_preserves_ties_missing_and_unknown_direction(self):
+        low, high = Decimal("0.0"), Decimal("5.45")
+        self.assertEqual(compare_rates(low, high, "Lower"), (-high, "more favorable"))
+        self.assertEqual(compare_rates(low, high, "Higher"), (-high, "less favorable"))
+        self.assertEqual(compare_rates(high, low, "Higher"), (high, "more favorable"))
+        self.assertEqual(compare_rates(high, low, "Lower"), (high, "less favorable"))
+        self.assertEqual(compare_rates(low, low, "Higher"), (low, "equal"))
+        self.assertEqual(compare_rates(None, high, "Lower"), (None, "unavailable"))
+        self.assertEqual(compare_rates(low, None, "Higher"), (None, "unavailable"))
+        self.assertEqual(compare_rates(low, high, None), (-high, "direction unknown"))
+
+    async def test_population_peer_replay_recovers_misplaced_indicator_and_failed_review(self):
+        table = self.scoped_workbook()
+        metrics = ["experiencing pain in long-term care", "experiencing worsened pain in long-term care"]
+        table.titles = {m: m.title() for m in metrics}
+        table.locations = {home: dict(zip(metrics, data.values())) for home, data in table.locations.items()}
+        question = "Which LTC homes have significantly worse pain outcomes than their peers?"
+        pair = [("lookup_peer_comparison", {"place": metrics[0]}), ("catalog", {"search": metrics[0]})]
+        client = model_replay([json.dumps({"tool": name, "arguments": args}) for name, args in pair * 2])
+        board = await self.ask(question, table, client=client, provider="cohere")
+        answer = board.latest(Answer)
+        self.assertEqual(board.query_count, 1)
+        self.assertEqual(answer.status, "partial")
+        self.assertIn("does not establish", answer.text)
+        self.assertIn("Experiencing worsened pain", answer.text)
+        self.assertIn("Northern Peer", answer.text)
+        self.assertIn("too few eligible years or peers", answer.text)
+        self.assertNotIn("significantly worse", answer.text)
+        self.assertIn("Review of this result was incomplete", answer.text)
+        self.assertTrue((self.graph_dir / answer.analysis["report"]).is_file())
+        self.assertIn("from place to metrics", board.posts[1].content.result)
+        self.assertEqual(len(client.create_calls), 4)
+
+        wrong = {"answer": "Northern Peer is significantly worse.", "references": ["E1"]}
+        steps = [("lookup_peer_comparison", {"metrics": metrics, "outcome": "worse"}),
+                 ("finish", wrong), ("endorse", wrong)]
+        client = model_replay([json.dumps({"tool": name, "arguments": args}) for name, args in steps])
+        board = await self.ask(question, table, client=client, provider="gemini")
+        self.assertEqual(board.latest(Answer).status, "partial")
+        self.assertIn("Northern Peer", board.latest(Answer).text)
+        self.assertNotIn("significantly worse", board.latest(Answer).text)
+        self.assertEqual(len(client.create_calls), 3)
+
+    def test_population_peer_medians_exclude_self_missing_and_singletons(self):
+        from statistics import median
+
+        table = self.scoped_workbook()
+        falls, function = "falls rate", IMPROVED_FUNCTION.casefold()
+        base = next(home for home in table.locations if home.province == "Ontario")
+        locations = {replace(base, name=str(i)): {falls: {2024: Decimal(v)}, function: {2024: Decimal(v)}}
+                     for i, v in enumerate([0, 2, 2, 2, 9])}
+        locations[base] = {falls: {2024: Decimal("1.1")}}
+        locations[replace(base, name="Isolated", province="Other")] = {falls: {2024: Decimal(15)}}
+        for scope in ("province", "all"):
+            year, rows, counts, joint = peer_population(locations, [falls, function], None, scope)
+            self.assertEqual(year, 2024)
+            self.assertEqual(counts[falls]["unavailable"], int(scope == "province"))
+            self.assertEqual(counts[function]["equal"], 3)
+            self.assertEqual(joint["comparable"], 5)
+            self.assertEqual(joint["less_favorable"], 0)
+            for row in rows:
+                metric = row["Indicator"]
+                other = [series[metric][year] for home, series in locations.items()
+                         if home.name != row["Place or organization"] and metric in series
+                         and (scope == "all" or home.province == row["Cohort"])]
+                self.assertEqual(Decimal(row["Peer median"]), median(other))
+                self.assertEqual(int(row["Peers"]), len(other))
+        work = Workspace("How does Baycrest compare to peers?", table, self.graph_dir, 3, (), None, "cohere")
+        with self.assertRaisesRegex(ValueError, "indicator"):
+            work.lookup_peer_comparison(place=falls)
+        self.assertEqual(work.source_reads, 0)
+
+    async def test_catalog_stall_without_plan_hands_off_to_query(self):
+        steps = [("catalog", {"search": "falls"})] * 3
+        steps += [("lookup_peer_comparison", {"metrics": ["falls rate"], "outcome": "worse"}),
+                  ("post", {"message": "See E2 for descriptive comparisons."}),
+                  ("finish", {"answer": "See the comparisons.", "references": ["E2"]}),
+                  ("endorse", {"answer": "See the comparisons.", "references": ["E2"]})]
+        client = model_replay([json.dumps({"tool": name, "arguments": args}) for name, args in steps])
+        board = await self.ask("Which homes have worse falls rates than their peers?",
+                               self.scoped_workbook(), client=client, provider="cohere")
+        self.assertEqual(board.query_count, 1)
+        self.assertTrue(any(p.author == "query" and p.tool == "lookup_peer_comparison" for p in board.posts))
+        self.assertEqual(board.latest(Answer).status, "accepted")
+        self.assertIn("Northern Peer", board.latest(Answer).text)
+
+    async def test_peer_claims_render_from_each_cited_home_even_after_wrong_endorsement(self):
+        import dashboard_server
+
+        table = self.scoped_workbook()
+        # Two measures, two distinct reference groups. Both reference values appear in evidence.
+        metrics = ["experiencing pain in long-term care", "experiencing worsened pain in long-term care"]
+        table.titles = {metric: metric.title() for metric in metrics}
+        homes = {home.name: home for home in table.locations}
+        provincial_peer = replace(homes["York Care Centre (N.B.)"], name="Other home (N.B.)")
+        pairs = [(homes["Baycrest (Ont.)"], "2.0", "7.6"), (homes["Northern Peer (Ont.)"], "3.1", "8.7"),
+                 (homes["York Care Centre (N.B.)"], "1.8", "8.0"), (provincial_peer, "5.45", "8.4")]
+        table.locations = {home: {m: {2024: Decimal(v)} for m, v in zip(metrics, [a, b])} for home, a, b in pairs}
+        wrong = ("Baycrest and York Care Centre had significantly worse pain outcomes. "
+                 "Baycrest had a higher rate of pain at 2.0% than the median of 3.1%. "
+                 "York Care Centre had 8.0% worsened pain versus a provincial median of 8.7%.")
+        refs = ["E1", "E2"]
+        steps = [("lookup_peer_comparison", {"place": home}) for home in ("Baycrest", "York Care Centre")]
+        steps += [(tool, {"answer": wrong, "references": refs}) for tool in ("finish", "endorse")]
+        client = model_replay([json.dumps({"tool": name, "arguments": args}) for name, args in steps])
+        question = "Compare Baycrest and York Care Centre with their provincial peers for pain outcomes."
+        with patch.object(dashboard_server, "build_client", return_value=client):
+            result = await dashboard_server.ask(question, table, "test", provider="cohere")
+        self.assertEqual(result["status"], "accepted")
+        self.assertNotIn("significantly worse", result["answer"])
+        self.assertIn("cannot establish statistical significance", result["summary"])
+        self.assertIn("2.0% vs 3.1% peer median, 1.1 percentage points below", result["summary"])
+        self.assertIn("7.6% vs 8.7% peer median", result["summary"])
+        self.assertIn("1.8% vs 5.45% peer median", result["summary"])
+        self.assertIn("8.0% vs 8.4% peer median, 0.4 percentage points below", result["summary"])
+        self.assertNotIn("8.0% vs 8.7%", result["summary"])
+        state = json.loads(client.create_calls[-1]["messages"][1].content.split("\nCurrent assignment:")[0])
+        self.assertNotIn("significantly worse", state["draft"][0])
+        self.assertIn("8.0% vs 8.4%", state["draft"][0])
+
+        work = Workspace(question, table, self.graph_dir, 3, (), None, "cohere")
+        work.lookup_peer_comparison("Baycrest")
+        work.lookup_peer_comparison("York Care Centre")
+        work.report_gap(wrong, wrong, ["E2"])
+        self.assertEqual(work.answer.status, "partial")
+        self.assertNotIn("Baycrest", work.answer.text)
+        self.assertNotIn("significantly worse", work.answer.text)
+        self.assertIn("8.0% vs 8.4%", work.answer.text)
+
+    def test_significance_requires_evidence_at_draft_review_and_partial_delivery(self):
+        work = Workspace("Compare two homes.", self.scoped_workbook(), self.graph_dir, 2, (), None, "cohere")
+        work.indicator_table(["Baycrest", "York Care Centre"])
+        for action in (work.finish, work.endorse, partial(work.report_gap, gap="More data needed.")):
+            for claim in ("The rates are significantly different.", "The rates are statistically better.",
+                          "There is no significant difference.", "The difference is reliable (p < 0.05).",
+                          "Rates were significantly worse but statistical significance cannot be established."):
+                with self.subTest(action=action, claim=claim), self.assertRaisesRegex(ValueError, "statistical test"):
+                    action(answer=claim, references=["E1"])
+        self.assertIsNone(work.approved)
+        self.assertIsNone(work.answer)
+        with self.assertRaisesRegex(ValueError, "lookup_peer_comparison"):
+            work.endorse("Baycrest reported higher falls than the peer median.", ["E1"])
+        work.endorse("Baycrest had fewer falls. Statistical significance cannot be established.", ["E1"])
+        work.publish()
+        self.assertEqual(work.answer.status, "accepted")
+
     async def test_overall_peer_intent_rejects_single_measure_and_can_revise_after_review(self):
         import dashboard_server
 
@@ -450,7 +1069,10 @@ class BlackboardTests(unittest.IsolatedAsyncioTestCase):
                                context={"title": "Baycrest", "question": "What's Baycrest doing?"})
         self.assertEqual(board.latest(Answer).status, "accepted")
         self.assertIn("missing these indicators", client.create_calls[3]["messages"][1].content)
-        self.assertTrue(board.latest(Answer).text.startswith(headline))
+        conclusion = board.latest(Answer).text
+        self.assertIn("mixed", conclusion)
+        self.assertIn("9.1 percentage points below (more favorable)", conclusion)
+        self.assertIn("4.7 percentage points below (less favorable)", conclusion)
         report = next(post.content for post in board.posts if post.tool == "lookup_peer_comparison" and post.author == "query")
         self.assertEqual(len(dashboard_server.home_evidence(report)["rows"]), 2)
 

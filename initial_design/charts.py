@@ -285,24 +285,36 @@ def save_indicator_series(directory: Path, report: "HomeReport") -> Path:
     with _draw_lock:
         columns = min(2, len(groups))
         rows = math.ceil(len(groups) / columns)
-        fig = Figure(figsize=(5.6 * columns, 2.45 * rows + 0.8), dpi=150, layout="constrained")
+        single = len(groups) == 1
+        fig = Figure(figsize=(7.2 if single else 5.6 * columns, 4 if single else 2.45 * rows + 0.8),
+                     dpi=150, layout="constrained")
         FigureCanvasAgg(fig)
         axes = list(fig.subplots(rows, columns, squeeze=False).flat)
         for ax, (title, observations) in zip(axes, groups.items()):
             years = [item.year for item in observations]
             for i, (name, color) in enumerate(zip(report.labels, cycle((_blue, "#a44c1d", "#437355", "#674782")))):
                 values = [float(item.rates[i]) if item.rates[i] is not None else math.nan for item in observations]
-                ax.plot(years, values, color=color, marker="o", markersize=3, label=name)
+                # A request for separate years does not describe the path between them.
+                connected = all(right == left + 1 for left, right in zip(years, years[1:]))
+                ax.plot(years, values, color=color, marker="o", markersize=4, label=name,
+                        linestyle="-" if connected else "none")
+                if single and len(report.labels) == 1 and len(years) <= 10:
+                    for item in observations:
+                        if item.rates[i] is not None:
+                            ax.annotate(f"{item.rates[i]}%", (item.year, float(item.rates[i])), xytext=(0, 9),
+                                        textcoords="offset points", ha="center", color=_blue, weight="bold", fontsize=9)
+                    ax.margins(y=.2, x=.09)
             ax.set_title(fill(title.removesuffix(" in Long-Term Care"), 34), fontsize=9)
-            ax.set_xticks(years, [str(year) for year in years])
+            ax.set_xticks(years, [f"{year}–{str(year+1)[-2:]}" for year in years], fontsize=9)
             ax.set_ylabel("Rate (%)", fontsize=8)
             ax.grid(axis="y", alpha=0.2)
         for ax in axes[len(groups):]:
             ax.set_visible(False)
         if len(report.labels) > 1:
             fig.axes[0].legend(fontsize=7)
-        fig.suptitle("Long-term care indicators by fiscal year", color=_ink, weight="bold")
-        fig.supxlabel(f"Fiscal start year | {report.source}", fontsize=8)
+        subject = report.request.homes[0].name if len(report.request.homes) == 1 else "Long-term care indicators"
+        fig.suptitle(fill(f"{subject} · Fiscal years", 55), color=_ink, weight="bold")
+        fig.supxlabel(report.source, fontsize=8)
         _write_figure(fig, target, payload)
     return target
 

@@ -50,6 +50,8 @@ async def main() -> None:
         return
     data = LTC_DATASETS[args.dataset] if args.dataset else args.data or default_data_path()
     graph_dir = args.graph_dir or (COMPARISON_DIR / args.dataset / "graphs" if args.dataset else DEFAULT_GRAPH_DIR)
+    if graph_dir.exists() and not graph_dir.is_dir():
+        parser.error(f"Graph output must be a directory: {graph_dir}")
     if args.max_queries is not None and args.max_queries < 1:
         parser.error("--max-queries must be positive")
     try:
@@ -90,6 +92,8 @@ async def main() -> None:
     print(answer.text)
     if answer.graph:
         print(f"Graph: {answer.graph.filename}")
+    if answer.analysis:
+        print(f"Report: {graph_dir / answer.analysis['report']}")
 
 
 if __name__ == "__main__":

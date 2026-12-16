@@ -18,7 +18,17 @@ async function asJson(response) {
 }
 
 export async function sendQuery(question, context, history, { signal, onProgress }) {
-  const response = await post('/api/query', { question, context, history }, {
+  // Match the server's byte limit. Preserve the conversation in the browser.
+  const payload = { question, context, history };
+  const encoder = new TextEncoder();
+  let bytes = encoder.encode(JSON.stringify(payload)).length;
+  let first = 0;
+  while (bytes > 1_000_000 && first < history.length) {
+    bytes -= encoder.encode(JSON.stringify(history[first])).length + (first + 1 < history.length ? 1 : 0);
+    first++;
+  }
+  payload.history = history.slice(first);
+  const response = await post('/api/query', payload, {
     signal, headers: { Accept: streamType },
   });
   if (!response.ok || !response.headers.get('Content-Type')?.includes(streamType)) {

@@ -31,6 +31,7 @@ class Answer:
     status: str
     text: str
     graph: Graph | None = None
+    analysis: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -105,8 +106,14 @@ class Interaction(RoutedAgent):
         elif feedback.verdict == "accept":
             query, evidence = board.latest(Query), board.latest(Evidence)
             question = board.latest(Question).text
-            graph = None if text_only(question) else await generate_graph(query, evidence, self.graph_dir, ctx.cancellation_token)
             text = with_detail(render(query, evidence), query, evidence)
+            graph, status = None, "accepted"
+            if not text_only(question):
+                try:
+                    graph = await generate_graph(query, evidence, self.graph_dir, ctx.cancellation_token)
+                except (OSError, ImportError, RuntimeError, ValueError):
+                    text += "\nThe chart could not be created. The reported values are still available."
+                    status = "partial"
             extreme = re.match(r"Show the (lowest|highest) annual rate for ", question, re.I)
             if extreme and not query.other_metric:
                 choose = min if extreme[1].lower() == "lowest" else max
@@ -118,7 +125,7 @@ class Interaction(RoutedAgent):
             elif query.place and query.metric in DEFINITIONS and not query.other_metric:
                 definition = DEFINITIONS[query.metric]
                 text += f"\n{definition.meaning} CIHI definition — {definition.url}"
-            return Post(author=self.id.type, content=Answer("accepted", text, graph),
+            return Post(author=self.id.type, content=Answer(status, text, graph),
                         tool="draw_graph" if graph else None)
         else:
             text = feedback.reason
@@ -197,12 +204,13 @@ async def run(question: str, table: RateTable, *, max_queries: int | None = None
         board = await collaborate(question, table, client, graph_dir, max_queries - recovery_reads,
                                   history, context, provider, trace, cancellation_token)
         board = board.model_copy(update={"max_queries": max_queries})
-        if board.latest(Answer).status in {"accepted", "partial"} or board.query_count >= max_queries:
+        if board.route == "coverage" or board.latest(Answer).status in {"accepted", "partial"} or board.query_count >= max_queries:
             return board
         recovery_question = local_question if local_question and local_question != question else board.resolved_question or question
         local = await run(recovery_question, table, max_queries=max_queries - board.query_count,
-                          graph_dir=graph_dir, cancellation_token=cancellation_token)
-        if local.latest(Answer).status == "accepted" or any(p.tool == "model_unavailable" for p in board.posts):
+                          history=history, context=context, graph_dir=graph_dir, cancellation_token=cancellation_token)
+        if (local.route == "coverage" or local.latest(Answer).status in {"accepted", "partial"}
+                or any(p.tool == "model_unavailable" for p in board.posts)):
             recovery = Post(author="coordinator", tool="local_recovery", content=Activity("Used the offline evidence tools."))
             posts = (recovery, *local.posts[1:])
             if trace:
@@ -210,12 +218,38 @@ async def run(question: str, table: RateTable, *, max_queries: int | None = None
                     trace(post)
             return Board(posts=(*board.posts[:-1], *posts), max_queries=max_queries,
                          source_reads=board.query_count + local.query_count, route=local.route,
-                         resolved_question=recovery_question)
+                         resolved_question=local.resolved_question or recovery_question)
         return board
     question = local_question or question
     start = Post(author="user", content=Question(question))
     if trace:
         trace(start)
+    if table.locations and (table.workbook_rows is not None or re.search(r"\bpeers?\b", question, re.I)):
+        # Offline and recovery use the very same computation and delivery checks.
+        from .deliberation import Workspace
+        work = Workspace(question, table, graph_dir, max_queries, history, context, None)
+        work.trace = trace
+        if result := work.coverage_board():
+            return result
+        if work.view or (work.population_peers and not work.ambiguities and work.topic_indicators()):
+            try:
+                if work.view:
+                    result = await asyncio.to_thread(work.read_view)
+                    work.record("query", "indicator_series", result)
+                else:
+                    scope = "all" if re.search(r"\b(nationally|across canada|all reporting homes)\b", question, re.I) else "province"
+                    result = await asyncio.to_thread(work.lookup_peer_comparison, scope=scope)
+                    work.record("analysis", "lookup_peer_comparison", result)
+                finding = work.findings["E1"]
+                work.endorse(finding.summary or finding.report.summary, ["E1"])
+                await asyncio.to_thread(work.publish)
+            except ValueError as exc:
+                work.answer = Answer("insufficient", str(exc))
+            finally:
+                work.database.close()
+            work.add_post(Post(author="interaction", content=work.answer))
+            return Board(posts=tuple(work.posts), max_queries=max_queries, source_reads=work.source_reads,
+                         route=work.route, resolved_question=work.resolved_question)
     if question.strip().casefold().rstrip("!.?") in {"hi", "hello", "hey", "thanks", "thank you"}:
         reply = ("You're welcome." if question.strip().casefold().startswith("thank") else
                  "Hi! I can help you explore long-term care rates, compare results and create charts.")

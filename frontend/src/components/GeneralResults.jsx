@@ -43,13 +43,20 @@ export default function GeneralResults({ pending, stopping, activity = [], elaps
       <>
         {notice && <p className="general-results__note">{notice}</p>}
         <p className="general-results__question">You asked: {result.question}</p>
+        {result.report && (
+          <a className="general-results__report" href={`/api/reports/${encodeURIComponent(result.report)}`}
+            target="_blank" rel="noopener noreferrer">
+            Explore all sites and years ↗
+          </a>
+        )}
         <p className="general-results__summary">{withLinks(result.summary)}</p>
         {result.notes.map((note) => (
           <p key={note} className="general-results__note">{withLinks(note)}</p>
         ))}
         {result.mode && (
           <p className="general-results__source">
-            {result.mode === 'model' ? `${result.provider ?? 'Model'} response` : 'Local response'}
+            {result.route === 'coverage' ? 'Workbook coverage check'
+              : result.mode === 'model' ? `${result.provider ?? 'Model'} response` : 'Local response'}
           </p>
         )}
         {result.dataset && <p className="general-results__source">Data: {result.dataset}</p>}
