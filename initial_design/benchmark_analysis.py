@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from time import perf_counter
 
 from .deliberation import Workspace
-from .providers import api_key
+from .providers import PROVIDERS, api_key
 from .trends import RateTable
 
 QUESTION = "Which LTC homes have the best pain management outcomes?"
@@ -61,7 +61,7 @@ async def benchmark(variant, provider):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--live", choices=["cohere", "gemini"], help="Send one model-assisted query per dataset.")
+    parser.add_argument("--live", choices=PROVIDERS, help="Send one model-assisted query per dataset.")
     parser.add_argument("--dataset", choices=["with-hl", "without-hl", "both"], default="both")
     args = parser.parse_args()
     variants = ("without_hl", "with_hl") if args.dataset == "both" else [args.dataset.replace("-", "_")]

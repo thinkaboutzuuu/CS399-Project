@@ -12,7 +12,7 @@ from openai import APIError
 from .agents import Answer, run
 from .charts import DEFAULT_GRAPH_DIR
 from .cihi import COMPARISON_DIR, LTC_DATASETS, add_data_arguments, default_data_path
-from .providers import DEFAULT_PROVIDER, PROVIDERS, api_key, build_client, check_provider, model_name, provider_error
+from .providers import DEFAULT_PROVIDER, PROVIDERS, api_key, build_client, check_error_detail, check_provider, model_name, provider_error
 from .trends import RateTable
 
 
@@ -43,7 +43,11 @@ async def main() -> None:
         except APIError as error:
             status = getattr(error, "status_code", None)
             http = f" (HTTP {status})" if status else ""
-            parser.exit(1, f"{model}{http}: {provider_error(args.provider, error)}\n")
+            detail = check_error_detail(error.body, key) if args.trace else ""
+            reason = provider_error(args.provider, error)
+            if detail:
+                reason += f"\nProvider message (redacted): {detail}"
+            parser.exit(1, f"{model}{http}: {reason}\n")
         except ValueError as error:
             parser.exit(1, f"{model}: {error}\n")
         print(f"{model} connection check passed.")

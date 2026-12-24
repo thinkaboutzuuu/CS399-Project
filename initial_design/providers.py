@@ -6,6 +6,7 @@ from openai import APIError
 
 DEFAULT_PROVIDER = "gemini"
 PROVIDERS = {
+    "openai": ("OpenAI", "gpt-5.4-mini", "https://api.openai.com/v1"),
     "gemini": ("Gemini", "gemini-3.8-flash", "https://generativelanguage.googleapis.com/v1beta/openai/"),
     "cohere": ("Cohere", "command-r-08-2024", "https://api.cohere.ai/compatibility/v1"),
 }
@@ -18,6 +19,25 @@ def api_key(provider: str) -> str:
 
 def model_name(provider: str) -> str:
     return os.getenv(f"{provider.upper()}_MODEL", "").strip() or PROVIDERS[provider][1]
+
+
+def check_error_detail(body: object, key: str) -> str:
+    """Only for the fixed connection probe, never a dashboard request or query log."""
+    entries = [body]
+    for entry in entries:
+        if isinstance(entry, list):
+            entries.extend(entry)
+        elif isinstance(entry, dict):
+            entries.append(entry.get("error"))
+            message = entry.get("message")
+            if not isinstance(message, str) or not message.strip():
+                continue
+            if key:
+                message = message.replace(key, "[redacted]")
+            message = re.sub(r"(?i)(?:bearer\s+|(?:api[_-]?)?key[=:]\s*)[^\s&]+", "[redacted]", message)
+            message = re.sub(r"AIza[\w-]+|[\w-]{32,}", "[redacted]", message)
+            return " ".join("".join(c if c.isprintable() else " " for c in message).split())[:400]
+    return ""
 
 
 def gemini_bad_request_reason(body: object) -> str:

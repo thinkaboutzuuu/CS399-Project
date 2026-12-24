@@ -153,3 +153,65 @@ The scheduler checks whether the evidence, plan, draft, graph or approval change
 | `collaborate()` and its helpers | Run the coordinator loop. `assign()` constructs the role and task. `delegate()` dispatches and waits for it. `reply()` handles simple conversation. `recover_stall()` can make one focused handoff when progress stops. |
 
 `Assignment` carries a role and task. `Finding` contains model-facing text, optional data and rendering fields. `EvidenceScope` carries optional coverage checks for older structured requests. See [design references and evaluation](agent-loop-evaluation.md) for the motivation and test procedure.
+
+## Regional analysis and recovery
+
+A province can select a group of facilities even when there is no provincial total in the workbook.
+For a question naming a workbook province without a specific facility, facility view, or existing
+population peer request, `Cohort.discover` resolves the selected regions and fiscal start years.
+The board distinguishes requested years from reporting years. The home count includes sites with
+any observation in that window. The count eligible for a particular calculation can be smaller.
+
+The coordinator can describe a method in `set_intent(goal, criteria)`. For a new regional plan
+without findings, this hands work to Analysis. Agents see the same selection and tool schemas.
+Single-home and snapshot tools are omitted for this path. Analysis can use `run_sql` over
+`cohort`, inspect the result, correct its SQL, and post an evidence ID. The full `rates` and
+`worksheet` tables are still available for comparison groups and extra fields. Evaluation should
+check the actual SQL, including grouping, denominators, exclusions and units, before endorsing
+a draft. The SQL is included with supporting evidence for cohort calculations.
+
+The SQLite aggregate `slope(y, x)` estimates least-squares change per unit of x. It returns
+NULL with fewer than two distinct usable x values. In `cohort`, `favorable_rate` reverses the sign
+for lower-is-better measures so positive annual slopes indicate improvement. The full
+`rates` table also exposes this numeric field. The separate `direction` column contains text.
+SQLite silently treats these labels as zero in multiplication, so the workspace rejects direct
+arithmetic on them and prevents CTEs from hiding the source tables. These checks catch common
+mistakes and leave the interpretation of the calculation to the reviewer.
+
+For a regional selection, `cohort_trends` stores each facility and metric's slope as
+`annual_change` with the first year, last year and distinct reporting-year count. This is
+computed over observed rates, so check coverage before comparing uneven histories. A home can
+have a high average rate and a declining trend. The model chooses
+the calculation. No default composite score is assigned to a facility.
+
+Run `initial_design/.venv/bin/python -m initial_design.benchmark_cohort` from the project root
+to replay the five-year Ontario example on both workbooks. Only the model replies are scripted.
+The benchmark checks the SQL results against an independent Python calculation, including
+ranking order, eligible count and rounded scores. It gives each of nine measures equal weight
+and requires all five annual rates per measure. This choice excludes incomplete histories and
+can hide differences between indicators. The replay tests execution and handoffs. Live model
+selection and interpretation need a separate run with a configured provider.
+
+## Association evidence
+
+SQLite `corr(x, y)` gives a descriptive Pearson coefficient over non-null pairs.
+A join can repeat facilities, so that number alone cannot support a significance claim.
+For two facility indicators within a regional cohort, `test_correlation(metrics)` pairs
+the reported rates by facility within each selected fiscal year. An unmatched rate is
+excluded for that year only. A year with fewer than three pairs or a constant variable
+is labeled untestable.
+
+The tool compares the absolute Pearson coefficient with coefficients after shuffling
+one rate across homes, assuming exchangeable homes under independence. It enumerates
+all permutations for up to seven pairs. For larger samples it uses 19,999 random
+permutations with a fixed seed and includes the observed pairing in the count. The
+smallest simulated p-value is 0.00005. Holm adjustment covers the testable years in
+the request, even when some homes recur across years. See the [SciPy pairing
+test](https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.permutation_test.html)
+and [R adjustment methods](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/p.adjust.html).
+
+The reviewer cites the computed evidence ID. The dashboard renders the verified counts,
+coefficients and test decisions from that evidence. The results describe cross-sectional
+relationships between homes. A shared operator or regional clustering can weaken the
+exchangeability assumption. This analysis does not estimate a within-home change or a
+resident-level drug effect.

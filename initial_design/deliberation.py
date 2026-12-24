@@ -16,11 +16,12 @@ from autogen_core.models import (AssistantMessage, ChatCompletionClient, Functio
 from autogen_core.tools import FunctionTool
 from openai import APIError, UnprocessableEntityError
 
+from .association import annual_association
 from .analysis_tools import Grouping, Order, Statistic, summarize_rates
 from .agents import Activity, Answer, Board, Post, Question, Trace
 from .charts import ChartType, Graph, chart_rule, save_graph, save_home_graph, save_indicator_series, save_record_graph, text_only
 from .cihi import HOME_REFERENCE, PROVINCES, Place, words
-from .data_workspace import DataWorkspace
+from .data_workspace import Cohort, DataWorkspace, sql_schema
 from .family import DEFINITIONS
 from .facility_views import coverage_gap, resolve_view
 from .home_reports import HomeReport, HomeRequest, PeerScope, lookup_home_report, lookup_indicator_series, lookup_peer_report, peer_answer, shared_years
@@ -138,7 +139,6 @@ class Workspace:
         self.draft: tuple[str, list[str]] | None = None
         self.intent: dict | None = None
         self.scope: EvidenceScope | None = None
-        self.database = DataWorkspace(table)
         self.completion_gap: str | None = None
         self.graph: tuple[str, Graph] | None = None
         self.answer: Answer | None = None
@@ -146,6 +146,7 @@ class Workspace:
         self.source_reads = 0
         self.yielded = False
         # Configured providers select tools through JSON. Injected clients may use native tools.
+        self.action_error = ""
         self.text_actions = provider is not None
         self.require_review = provider is not None
         self.provider_name = PROVIDERS[provider][0] if provider else "Model service"
@@ -166,6 +167,18 @@ class Workspace:
             and re.search(r"\b(homes|facilities|sites|organizations)\b", question, re.I)
             and any(p.level == "Facility" for p in table.locations))
         self.shared_years = shared_years(table, self.named_homes, table.titles)
+        self.cohort = (Cohort.discover(table, self.resolved_question)
+                       if table.workbook_rows is not None and not self.named_homes
+                       and not self.view and not self.population_peers and not HOME_REFERENCE.search(question)
+                       else None)
+        self.database = DataWorkspace(table, self.cohort)
+        self.correlation_pair = ()
+        if (self.cohort and not self.ambiguities
+                and re.search(r"\b(?:correlat\w*|association|relationship)\b", question, re.I)
+                and not re.search(r"\b(?:spearman|kendall|partial|lagged|regression|controlling|adjusting)\b", question, re.I)):
+            pair = match_metrics(self.resolved_question, tuple(table.titles))
+            if len(pair) == 2:
+                self.correlation_pair = tuple(pair)
         self.trace = trace
         if trace:
             trace(self.posts[0])
@@ -184,6 +197,9 @@ class Workspace:
             return False
         if self.view:
             homes, metrics, years = self.view.homes, self.view.metrics, self.view.years
+        elif self.cohort and not self.cohort.reporting_years:
+            homes = ()
+            metrics, years = tuple(self.table.titles), self.cohort.years
         elif self.population_peers or (rate_lookup and _YEAR.search(self.resolved_question)):
             # A custom calculation may need observations outside a standard view.
             # Use dates in the question here too, never an agent's guessed year.
@@ -199,7 +215,8 @@ class Workspace:
                 return False
         else:
             return False
-        gap = coverage_gap(self.table, homes, metrics, years)
+        gap = coverage_gap(self.table, homes, metrics, years,
+                           provinces=self.cohort.provinces if self.cohort else ())
         if not gap:
             return False
         self.spend_read()
@@ -282,27 +299,39 @@ class Workspace:
                                          [SystemMessage(content=prompt), UserMessage(content=history, source="board")],
                                          cancellation_token=token,
                                          extra_create_args={"response_format": {"type": "json_object"}})
+        self.action_error = ""
         content = getattr(response, "content", None)
         if isinstance(content, list) and all(isinstance(c, FunctionCall) for c in content):
             return content
         content = content.strip() if isinstance(content, str) else ""
         fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", content, re.DOTALL | re.IGNORECASE)
         try:
-            action = json.loads(fenced[1] if fenced else content)
+            # Accept literal line breaks in SQL strings, then re-encode before tool validation.
+            action = json.loads(fenced[1] if fenced else content, strict=False)
             if isinstance(action, str):
                 action = json.loads(action)
             if isinstance(action, list) and len(action) == 1:
                 action = action[0]
             if not isinstance(action, dict) or set(action) != {"tool", "arguments"}:
+                self.action_error = "Missing or extra action fields." if isinstance(action, dict) else "Expected an object."
                 return []
             arguments = action["arguments"]
             if isinstance(arguments, str):
                 arguments = json.loads(arguments)
             if isinstance(action["tool"], str) and isinstance(arguments, dict):
                 return [FunctionCall(id=uuid4().hex, name=action["tool"], arguments=encoded(arguments))]
+            self.action_error = "tool must be a string and arguments must be an object."
+        except json.JSONDecodeError as exc:
+            self.action_error = f"Invalid JSON at line {exc.lineno}, column {exc.colno}: {exc.msg}."
         except (ValueError, RecursionError):
-            pass
+            self.action_error = "Invalid JSON structure."
         return []
+
+    def action_feedback(self):
+        hint = 'Return one JSON object with "tool" and "arguments" matching an available schema.'
+        if self.last_failure and self.last_failure[0] == "run_sql":
+            hint += ' Put the corrected SELECT in {"tool":"run_sql","arguments":{"sql":"..."}}.'
+        return f"{self.action_error} {hint}".strip()
 
     def model_result(self, result: str) -> str:
         """Leave full tables in the workspace and trace. Keep calculations and scope in context."""
@@ -354,13 +383,20 @@ class Workspace:
                         "shared_fiscal_start_years_for_named_homes": self.shared_years,
                         "candidate_topic_indicators": self.topic_indicators(),
                         "requested_rate_table": self.view.selectors() if self.view else None,
+                        "cohort": asdict(self.cohort) if self.cohort else None,
+                        "sql_tables": sql_schema(bool(self.cohort)) if self.table.workbook_rows is not None else None,
+                        "paired_indicators": self.correlation_pair or None,
                         "population_peer_analysis": ("Use lookup_peer_comparison without place or year for full history."
                                                      if self.population_peers else None),
                         "public_board": public, "evidence_ids": list(self.findings),
                         "intent": self.intent, "coverage_checks": asdict(self.scope) if self.scope else None,
                         "next_step": ("Address the review gap." if self.completion_gap else
                                       "Use finish if the evidence answers the request. Only investigate a specific remaining gap."
-                                      if self.has_observations() else "Choose evidence that answers the request."),
+                                      if self.has_observations() else
+                                      "Choose the analysis tool, check the result and post the evidence ID."
+                                      if self.cohort and self.intent else
+                                      "Plan the calculation with set_intent(goal, criteria)." if self.cohort else
+                                      "Choose evidence that answers the request."),
                         "draft": self.draft, "completion_gap": self.completion_gap,
                         "approved_references": self.approved[1] if self.approved else [],
                         "chart_reference": self.graph[0] if self.graph else None,
@@ -786,7 +822,9 @@ class Workspace:
             raise ValueError("Give a goal and use fiscal start years for explicit periods.")
         intent = {"goal": goal.strip(), "criteria": criteria.strip(),
                   "deliverables": list(dict.fromkeys(deliverables or ["answer"]))}
-        names = tuple(dict.fromkeys(self.place(name).name for name in places or ()))
+        # A region on the board is already a filter, even when the plan lists it as a place.
+        regions = {words(p) for p in self.cohort.provinces} if self.cohort else set()
+        names = tuple(dict.fromkeys(self.place(name).name for name in places or () if words(name) not in regions))
         metrics = tuple(dict.fromkeys(self.metric(name) for name in indicators or ()))
         # A peer median is defined relative to a target facility. A population has no such target.
         benchmark = bool(names and (peer_comparison or peer_scope))
@@ -871,6 +909,11 @@ class Workspace:
             # The rectangular report includes explicit missing entries. It can still be
             # delivered as partial when one of the requested homes has no reported rate.
             return
+        if any(f.data and f.data.get("correlation_test") for f in findings):
+            return
+        if self.correlation_pair and self.significance_requested:
+            raise ValueError("A coefficient alone cannot verify significance. Use test_correlation with "
+                             f"metrics={list(self.correlation_pair)} and cite the returned evidence.")
         if self.population_peers and self.significance_requested and not any(f.analysis for f in findings):
             raise ValueError("A population peer question needs comparisons across sites. Use lookup_peer_comparison "
                              "with the topic indicators and omit place for all reporters.")
@@ -949,6 +992,10 @@ class Workspace:
     def checked_wording(self, answer: str, references: list[str]) -> str:
         """Keep the selection of evidence model-driven. Compute peer claims from those rows."""
         findings = [self.findings[ref] for ref in dict.fromkeys(references)]
+        tests = [f for f in findings if f.data and f.data.get("correlation_test")]
+        if tests:
+            # Only locally calculated test results can substantiate a correlation claim.
+            return "\n\n".join(f.summary for f in tests)
         if self.view_ref in references:
             report = self.findings[self.view_ref].report
             if not report.peer_comparison or report.time_series:
@@ -1060,6 +1107,9 @@ class Workspace:
     def deliver(self, answer: str, refs: list[str], graph: Graph | None, status: str = "accepted",
                 *, incomplete_review: bool = False) -> str:
         answer = self.checked_wording(answer, refs)
+        if any(f.data and f.data.get("correlation_test") and not any(row["p"] for row in f.rows)
+               for f in (self.findings[r] for r in refs)):
+            status = "partial"
         if incomplete_review:
             answer += "\n\nReview of this result was incomplete."
         cards = None
@@ -1121,6 +1171,8 @@ class Workspace:
         """Deliver useful partial findings after investigating a source or artifact gap. Describe exactly what remains unresolved."""
         if not gap.strip() or not self.findings or any(ref not in self.findings for ref in references):
             raise ValueError("Investigate the gap first, state it clearly, and cite only existing evidence IDs.")
+        if self.correlation_pair and self.significance_requested and self.source_reads < self.budget:
+            self.check_evidence(references)
         if self.population_peers and self.significance_requested and self.source_reads < self.budget:
             if not any(self.findings[r].analysis for r in references):
                 raise ValueError("Before reporting a gap, use lookup_peer_comparison without place for a statistical "
@@ -1248,18 +1300,43 @@ class Workspace:
         lines.append(f"Source: {self.table.filename}. Filters: {encoded(filters)}")
         return self.remember(Finding(encoded(result), rows=rows, display="\n".join(lines), data=result, summary=summary))
 
+    def test_correlation(self, metrics: list[str]) -> str:
+        """Test linear association between two distinct facility indicators in the selected cohort.
+        Supply both indexed metric names. Matches homes within each fiscal year and returns n,
+        Pearson r, two-sided permutation p and Holm-adjusted p. Use for significance instead of pooled SQL."""
+        pair = tuple(dict.fromkeys(self.metric(m) for m in metrics))
+        if not self.cohort or len(pair) != 2:
+            raise ValueError("Select a geographic cohort and exactly two distinct metrics.")
+        if self.correlation_pair and set(pair) != set(self.correlation_pair):
+            raise ValueError(f"Use the requested indicators {self.correlation_pair}.")
+        self.spend_read()
+        rows, summary = annual_association(self.table, pair, self.cohort)
+        data = {"source": self.table.filename, "correlation_test": True, "metrics": pair,
+                "cohort": asdict(self.cohort), "rows": rows, "summary": summary, "filters": {}}
+        display = "\n".join([" | ".join(rows[0]), *(" | ".join(row.values()) for row in rows),
+                              f"Source: {self.table.filename}"])
+        return self.remember(Finding(encoded(data), rows=rows, data=data, summary=summary, display=display))
+
     def run_sql(self, sql: str, limit: int = 30) -> str:
         """Compute over full data with one read-only SQLite SELECT or WITH. Joins, INTERSECT,
         grouping and window functions are available. rates(place, province, metric, year, rate, direction)
         contains reported facility percentages, indexed_indicators names and integer fiscal start years.
+        See sql_tables for exact columns. direction is text. Both rates and cohort have favorable_rate
+        (negative rate for Lower, positive for Higher). Read existing tables directly. For changes over
+        the selected window use cohort_trends.annual_change or slope(favorable_rate,year) per place and metric.
+        corr(x,y) gives descriptive Pearson r only. Use test_correlation for a formal association test.
         worksheet contains the original board columns as text. Quote column names with double quotes.
         Keep nulls distinct from zero. Use unique aliases. Display limit 1–100 applies after computation."""
         self.spend_read()
-        rows, truncated = self.database.query(sql, limit)
+        sources = set()
+        rows, truncated = self.database.query(sql, limit, sources=sources)
         if not rows:
             raise ValueError("No rows matched. Check metric names, period and conditions before retrying.")
         result = {"source": self.table.filename, "filters": {}, "sql": sql, "rows": rows, "more_rows": truncated}
         lines = [" | ".join(rows[0]), *(" | ".join(row.values()) for row in rows)]
+        if sources & {"cohort", "cohort_trends"}:
+            result["cohort"] = asdict(self.cohort)
+            lines.append("Calculation: " + sql)
         if truncated:
             lines.append("Additional rows omitted. Aggregate before drawing conclusions about the full result.")
         lines.append(f"Source: {self.table.filename}")
@@ -1272,6 +1349,8 @@ class Workspace:
             sources += (self.indicator_table, self.indicator_series, self.lookup_peer_comparison, self.analyze_rates)
             if self.table.workbook_rows is not None:
                 sources += (self.run_sql,)
+                if self.cohort:
+                    sources += (self.test_correlation,)
         return sources
 
     def tools(self, role: Role | Literal["coordinator"]):
@@ -1283,6 +1362,10 @@ class Workspace:
                    "coordinator": (*sources, self.set_intent, self.draw_graph, self.finish,
                                    self.publish, self.report_gap, self.clarify)}
         methods = actions[role]
+        if self.cohort:
+            # Keep the general computation tools. A region cannot fill a facility argument.
+            excluded = {"indicator_table", "indicator_series", "lookup_rates", "lookup_peer_comparison", "analyze_rates"}
+            methods = [method for method in methods if method.__name__ not in excluded]
         return {f.__name__: FunctionTool(f, f.__doc__.strip()) for f in methods}
 
     async def execute(self, call: FunctionCall, tools, token) -> tuple[str, bool]:
@@ -1297,6 +1380,9 @@ class Workspace:
                 return f"These arguments already failed. Change the request. {previous_failure[2]}", True
             tool = tools.get(call.name)
             if tool is None:
+                if self.cohort and call.name in RATE_LOOKUPS | {"analyze_rates"} and "run_sql" in tools:
+                    raise ValueError("The region selects a group of homes. Use run_sql with FROM cohort "
+                                     "to calculate across the selected facilities and years.")
                 raise ValueError(f"{call.name!r} is unavailable. Available tools: {', '.join(tools)}.")
             args = tool_arguments(tool, call.arguments)
             # A rate question constrains the data independently of which lookup tool
@@ -1358,7 +1444,7 @@ class Collaborator(RoutedAgent):
                     UserMessage(content=work.state() + "\nCurrent assignment: " + message.task, source="coordinator")]
         work.yielded = False
         work.repeated_source = None
-        consecutive_errors = 0
+        consecutive_errors = format_errors = 0
         # A specialist can take several steps before returning control to the coordinator.
         for _ in range(6):
             calls = await work.request_action(self.role, self.client, messages, list(self.actions.values()), ctx.cancellation_token)
@@ -1366,13 +1452,14 @@ class Collaborator(RoutedAgent):
                 work.record(self.role, "post", calls)
                 return
             if not calls:
-                feedback = 'Return one JSON object with "tool" and "arguments" matching an available schema.'
+                feedback = work.action_feedback()
                 work.record(self.role, "action_error", feedback)
-                consecutive_errors += 1
-                if consecutive_errors >= 2:
+                format_errors += 1
+                if format_errors >= 2:
                     return
                 messages.append(UserMessage(content=feedback, source="repair"))
                 continue
+            format_errors = 0
             messages.append(AssistantMessage(content=calls, source=self.role))
             results = []
             for call in calls:
@@ -1417,7 +1504,7 @@ async def collaborate(question: str, table: RateTable, client: ChatCompletionCli
     social = FunctionTool(reply, "Reply directly to a greeting, thanks, or a question about dashboard capabilities.")
     actions = {"assign": selector, "reply": social, **work.tools("coordinator")}
     runtime.start()
-    invalid_actions = 0
+    invalid_actions = format_errors = 0
     repeated_turns = 0
     recovered_stall = False
     review_failed = False
@@ -1431,26 +1518,30 @@ async def collaborate(question: str, table: RateTable, client: ChatCompletionCli
         await runtime.send_message(Assignment(role, task), AgentId(role, "session"), cancellation_token=cancellation_token)
 
     async def recover_stall() -> bool:
-        nonlocal recovered_stall, repeated_turns, invalid_actions
+        nonlocal recovered_stall, repeated_turns, invalid_actions, format_errors
         # Planning is optional. A catalog-only run still has the original request to investigate.
         discovery_only = work.require_review and work.findings and not work.has_observations()
-        if recovered_stall or not (work.intent or work.named_places or discovery_only):
+        if recovered_stall or not (work.intent or work.named_places or work.cohort or discovery_only):
             return False
         recovered_stall = True
         if work.approved:
             role: Role = "interaction"
-        elif work.has_observations():
+        elif work.has_observations() or work.cohort:
             role = "analysis"
         else:
             role = "query"
         goal = work.intent["goal"] if work.intent else work.resolved_question
         last_issue = work.last_failure[2] if work.last_failure else None
+        if work.correlation_pair and work.significance_requested:
+            goal += f" Use test_correlation with metrics={list(work.correlation_pair)} and post its evidence ID."
+        elif work.cohort:
+            goal += " Use run_sql with the existing sql_tables. Check the scope, coverage and units, then post the evidence ID."
         task = (f"The previous attempts stalled. Advance the original goal: {goal}\n"
                 f"Current gap: {work.completion_gap or last_issue or 'Inspect the board for evidence or deliverables still needed.'}\n"
                 "Reuse findings and try a different action for any repeated lookup. Return the usable result or explain the limitation.")
         await delegate(role, task)
         work.repeated_source = None
-        repeated_turns = invalid_actions = 0
+        repeated_turns = invalid_actions = format_errors = 0
         return True
 
     try:
@@ -1463,7 +1554,7 @@ async def collaborate(question: str, table: RateTable, client: ChatCompletionCli
             calls = await work.request_action("coordinator", client, messages, list(actions.values()), cancellation_token)
             try:
                 if not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], FunctionCall):
-                    raise ValueError("Return one JSON object with keys tool and arguments matching an available schema.")
+                    raise ValueError(work.action_feedback())
                 call = calls[0]
                 if call.name == "assign":
                     work.last_failure = None
@@ -1479,12 +1570,13 @@ async def collaborate(question: str, table: RateTable, client: ChatCompletionCli
                         work.record("interaction", "publish", str(pending))
                     else:
                         break
-                invalid_actions += 1
-                if invalid_actions >= 2 and not await recover_stall():
+                format_errors += 1
+                if format_errors >= 2 and not await recover_stall():
                     break
                 if work.answer is not None:
                     break
                 continue
+            format_errors = 0
             work.repeated_source = None
             # Assignments pass control to a specialist. Other tools run on the coordinator's turn.
             if call.name == "assign":
@@ -1496,6 +1588,9 @@ async def collaborate(question: str, table: RateTable, client: ChatCompletionCli
                     work.record("coordinator", call.name, f"Tool error: {result}" if error else result)
                 # Give a failed action a correction turn. Repeated requests have their own stall counter.
                 invalid_actions = invalid_actions + 1 if error and not work.repeated_source else 0
+                if call.name == "set_intent" and work.cohort and not error and not work.findings:
+                    await delegate("analysis", "Execute the plan using test_correlation for paired indicators or run_sql for other calculations. Inspect the results, "
+                                   "correct errors and post the evidence ID and method.")
                 # Submitting a draft starts review. Approval is a separate step before delivery.
                 if call.name == "finish" and work.draft and not error:
                     await delegate("evaluation", "Review the draft against the original request and cited evidence. "
@@ -1504,7 +1599,8 @@ async def collaborate(question: str, table: RateTable, client: ChatCompletionCli
                         work.completion_gap = "Evaluation did not endorse the draft. Address its feedback and submit a revision."
             if work.answer is not None:
                 break
-            repeated_turns = repeated_turns + 1 if work.repeated_source or before == work.progress() else 0
+            repeated_turns = repeated_turns + 1 if work.repeated_source or (
+                before == work.progress() and not work.last_failure) else 0
             stalled = work.repeated_source or repeated_turns >= 2 or invalid_actions >= 2
             if (stalled and work.require_review and work.last_failure
                     and work.last_failure[0] in RATE_LOOKUPS | {"read_rows"} and work.view and not work.view_ref
@@ -1579,7 +1675,7 @@ async def collaborate(question: str, table: RateTable, client: ChatCompletionCli
             reason = "evaluation returned neither an approval nor a gap"
         elif repeated_turns >= 2:
             reason = "the agent repeated a source request without advancing the evidence"
-        elif invalid_actions >= 2:
+        elif invalid_actions >= 2 or format_errors >= 2:
             reason = "the agent could not select a valid action"
         else:
             reason = "the scheduling limit was reached"

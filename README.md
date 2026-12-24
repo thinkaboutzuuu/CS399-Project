@@ -54,6 +54,29 @@ With the CIHI export, submit **How does Sunnyside Home's quality of care compare
 - For a quick Gemini connection check, run `initial_design/.venv/bin/python -m initial_design --check-provider` in the terminal with the key loaded. It sends one test prompt and prints a diagnostic if Gemini rejects it. A comparison log entry with response mode `local_recovery` came from the offline fallback. [Gemini troubleshooting](https://aistudio.google.com/docs/troubleshooting)
 - To choose another Gemini model, export `GEMINI_MODEL` with its API model ID before starting. To switch providers, follow the [Cohere setup](#run-live-with-cohere).
 
+### Run live with OpenAI
+
+Create an [OpenAI API key](https://platform.openai.com/api-keys) with access to the selected model.
+[API billing is separate from ChatGPT](https://help.openai.com/en/articles/8156019).
+In macOS zsh, enter the key at the hidden prompt. The connection check sends one fixed message without workbook data.
+
+```zsh
+read -rs 'OPENAI_API_KEY?Paste your OpenAI API key and press Return: '
+echo
+export OPENAI_API_KEY
+export OPENAI_MODEL=gpt-5.4-mini
+initial_design/.venv/bin/python -m initial_design --provider openai --check-provider --trace
+```
+
+After a successful check, start the dashboard in the same terminal.
+
+```sh
+initial_design/.venv/bin/python dashboard_server.py --dataset without-hl --live --provider openai --trace
+```
+
+Use `--dataset with-hl` for the other workbook. Select another Chat Completions model supporting JSON mode via `OPENAI_MODEL`.
+For the [literature suite](#literature-questions), set `INITIAL_DESIGN_TEST_PROVIDER=openai` on the live test command.
+
 ### Run live with Cohere
 
 1. Complete [Install and build](#1-install-and-build) from the repository root.
@@ -137,11 +160,32 @@ initial_design/.venv/bin/python -m pip check
 From the project root, run the Python tests and build the frontend.
 
 ```bash
-initial_design/.venv/bin/python -m unittest initial_design.test_system initial_design.test_peer_analysis john_mediator.handoff.test_workflow
+initial_design/.venv/bin/python -m unittest initial_design.test_system initial_design.test_peer_analysis initial_design.test_literature john_mediator.handoff.test_workflow
 npm --prefix frontend run build
 ```
 
 These checks run without an API key. Live acceptance tests are opt-in. [Dashboard and agent live tests](initial_design/system_design.md#system-prompts-and-their-evaluation) · [Mediator live tests](john_mediator/README.md#acceptance-tests)
+
+### Literature questions
+
+Run the [seven manager questions](initial_design/test_literature.py) against both workbooks whenever changing the agent workflow. The default run exercises the offline dashboard. An expected failure identifies an unanswered question. Remove its marker when the offline answer passes. The live run uses the same questions with no expected failures. It sends 14 independent dashboard queries, which may each require multiple paid model calls.
+
+```bash
+initial_design/.venv/bin/python -m unittest -v initial_design.test_literature
+RUN_LIVE_INITIAL_DESIGN_TESTS=1 INITIAL_DESIGN_TEST_PROVIDER=cohere initial_design/.venv/bin/python -m unittest -v initial_design.test_literature
+```
+
+Live responses and graphs are saved in `outputs/ltc-comparison/<variant>/literature/<provider>/`. The automated checks screen for missing content. For a quality evaluation, review each answer against the workbook and the following criteria.
+
+| Case | What to verify |
+|---|---|
+| Worsening pain | The correct Baycrest measure and rate for every reported year, with the latest in context |
+| Falls | Baycrest and an Ontario mean for matching years, the weighting used, and the direction of the difference |
+| Direct comparison | All nine indicators, both homes, matched periods, missing values and favorable directions |
+| Improvement | Five named Ontario sites, definition of improvement, five-year coverage, eligibility, weighting and ties |
+| Association | Matched Ontario home observations, sample size, effect estimate, uncertainty, and appropriate handling of repeated years without inferring causality |
+| Provincial benchmark | Explicit benchmark, favorable and unfavorable examples and a conclusion on consistency |
+| Priorities | Specific gaps backed by comparisons and sensible next investigations without assuming causes |
 
 For a manual check using an LTC workbook, enter **Show how the falls rate at Sunnyside Home changed from 2020 to 2024.** The dashboard should show annual evidence and a line chart. With the bundled sample, ask **Show the falls rate trend from 2021 to 2024.**
 

@@ -345,6 +345,102 @@ class BlackboardTests(unittest.IsolatedAsyncioTestCase):
         workbook.save(path)
         return RateTable(path)
 
+    async def test_regional_calculation_recovers_and_preserves_scope(self):
+        import dashboard_server
+        table = self.scoped_workbook()
+        question = "How did Ontario homes change from 2022 to 2024?"
+        sql = """SELECT place, metric, min(year) AS first_year, count(*) AS years,
+                 round(slope(favorable_rate, year), 2) AS improvement
+                 FROM cohort GROUP BY place, metric"""
+        draft = {"answer": "Both measures improved by one percentage point per year.", "references": ["E1"]}
+        for start in [
+            [("lookup_peer_comparison", {"place": "Ontario"}), ("indicator_series", {"places": ["Ontario"]})],
+            [("set_intent", {"goal": question, "places": ["Ontario"]}),
+             ("run_sql", {"sql": "SELECT typo FROM cohort"})],
+        ]:
+            with self.subTest(start=start):
+                steps = start + [("run_sql", {"sql": sql}), ("post", {"message": "Use E1."}),
+                                 ("finish", draft), ("endorse", draft)]
+                client = model_replay([json.dumps({"tool": t, "arguments": a}) for t, a in steps])
+                posts = []
+                with patch.object(dashboard_server, "build_client", return_value=client):
+                    result = await dashboard_server.ask(question, table, "test", provider="cohere",
+                                                         graph_dir=self.graph_dir, trace=posts.append)
+                self.assertTrue(any(p.author == "analysis" and p.tool == "run_sql" for p in posts))
+                self.assertEqual(result["status"], "accepted")
+                self.assertEqual(result["evidenceText"].count(" | 2022 | 3 | 1.0"), 4)
+                self.assertNotIn("York Care Centre", result["evidenceText"])
+
+    async def test_invalid_sql_cannot_become_ranking_evidence(self):
+        table = self.scoped_workbook()
+        work = Workspace("How have Ontario facilities changed?", table, self.graph_dir, 8, (), None, "cohere")
+        self.addCleanup(work.database.close)
+        bad = """WITH cohort AS (SELECT * FROM rates WHERE province='Ontario')
+                 SELECT place, AVG(direction * rate) AS avg_improvement, COUNT(DISTINCT metric)
+                 FROM cohort GROUP BY place ORDER BY avg_improvement DESC LIMIT 5"""
+        for sql, hint in [(bad, "direction is text"),
+                          ('SELECT rate * c."direction" FROM cohort c', "direction is text"),
+                          ("WITH cohort AS (SELECT * FROM rates) SELECT * FROM cohort", "already exists"),
+                          ("SELECT indicator FROM cohort", "metric TEXT")]:
+            with self.subTest(sql=sql), self.assertRaisesRegex(ValueError, hint):
+                work.run_sql(sql)
+        self.assertFalse(work.findings)
+        work.run_sql("SELECT place, metric, annual_change, years_reported FROM cohort_trends")
+        rows = work.findings["E1"].rows
+        self.assertEqual(len(rows), 4)
+        for row in rows:
+            self.assertEqual(row["years_reported"], "4")
+            self.assertAlmostEqual(float(row["annual_change"]), 1)
+        work.run_sql("SELECT favorable_rate FROM rates WHERE metric='falls rate' AND direction='Lower'")
+        self.assertTrue(all(float(row["favorable_rate"]) < 0 for row in work.findings["E2"].rows))
+
+    async def test_analysis_repairs_sql_and_malformed_action_in_one_assignment(self):
+        import dashboard_server
+        question = "How did Ontario homes change from 2022 to 2024?"
+        draft = {"answer": "Both homes improved on both measures.", "references": ["E1"]}
+        actions = [json.dumps({"tool": "set_intent", "arguments": {"goal": question}}),
+                   json.dumps({"tool": "run_sql", "arguments": {"sql": "SELECT indicator FROM cohort"}}),
+                   '{"tool":',  # truncated JSON should not exhaust the SQL correction attempt
+                   '{"tool":"run_sql","arguments":{"sql":"SELECT place, metric, annual_change\nFROM cohort_trends"}}',
+                   '{"tool":"post","arguments":{"message":"E1 contains the annual changes."}}',
+                   json.dumps({"tool": "finish", "arguments": draft}),
+                   json.dumps({"tool": "endorse", "arguments": draft})]
+        client = model_replay(actions)
+        posts = []
+        with patch.object(dashboard_server, "build_client", return_value=client):
+            result = await dashboard_server.ask(question, self.scoped_workbook(), "test", provider="cohere",
+                                                 graph_dir=self.graph_dir, trace=posts.append)
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual([p.author for p in posts if p.tool == "run_sql"], ["analysis", "analysis"])
+        self.assertIn("Invalid JSON", client.create_calls[3]["messages"][1].content)
+        self.assertIn("cohort_trends", client.create_calls[1]["messages"][1].content)
+
+    async def test_coordinator_repair_separates_format_and_sql_errors(self):
+        import dashboard_server
+        draft = {"answer": "Two Ontario homes reported rates.", "references": ["E1"]}
+        client = model_replay([
+            '{"tool":"run_sql","arguments":{"sql":"SELECT indicator FROM cohort"}}',
+            '{"tool":',
+            '{"tool":"run_sql","arguments":{"sql":"SELECT count(DISTINCT place) AS homes FROM cohort"}}',
+            json.dumps({"tool": "finish", "arguments": draft}),
+            json.dumps({"tool": "endorse", "arguments": draft}),
+        ])
+        posts = []
+        with patch.object(dashboard_server, "build_client", return_value=client):
+            result = await dashboard_server.ask("How many Ontario homes reported rates?", self.scoped_workbook(),
+                                                 "test", provider="cohere", graph_dir=self.graph_dir, trace=posts.append)
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual([p.author for p in posts if p.tool == "run_sql"], ["coordinator", "coordinator"])
+
+    async def test_region_outside_reporting_window(self):
+        import dashboard_server
+        with patch.object(dashboard_server, "build_client", return_value=model_replay([])):
+            result = await dashboard_server.ask("How did New Brunswick homes change between 2014 and 2017?",
+                                                 self.scoped_workbook(), "test", provider="cohere",
+                                                 graph_dir=self.graph_dir)
+        self.assertIn("reporting homes in New Brunswick", result["summary"])
+        self.assertIn("2021", result["summary"])
+
     async def test_undated_rate_recovers_all_years_despite_single_year_model_calls(self):
         import dashboard_server
         table = self.scoped_workbook()
@@ -431,7 +527,7 @@ class BlackboardTests(unittest.IsolatedAsyncioTestCase):
         table.titles = {m: m.title() for m in metrics}
         table.locations = {h: dict(zip(metrics, data.values())) for h, data in table.locations.items()}
         question = "Has the quality of pain management in Baycrest improved between 2014 and 2017?"
-        for provider in ("cohere", "gemini"):
+        for provider in ("cohere", "gemini", "openai"):
             client = model_replay([])
             posts = []
             with patch.object(dashboard_server, "build_client", return_value=client):
@@ -718,7 +814,7 @@ class BlackboardTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_json_tool_feedback_and_selection_recovery(self):
         table = self.scoped_workbook()
-        for provider in ("cohere", "gemini"):
+        for provider in ("cohere", "gemini", "openai"):
             work = Workspace("Compare falls", table, self.graph_dir, 2, (), None, provider)
             tools = work.tools("coordinator")
             client = model_replay([
@@ -1030,6 +1126,47 @@ class BlackboardTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Baycrest", work.answer.text)
         self.assertNotIn("significantly worse", work.answer.text)
         self.assertIn("8.0% vs 8.4%", work.answer.text)
+
+    def test_correlation_permutation_edge_cases(self):
+        from .association import permutation_test
+        self.assertEqual(permutation_test([(1, 2), (2, 3)]), (None, None))
+        self.assertEqual(permutation_test([(1, 2), (1, 3), (1, 4)]), (None, None))
+        r, p = permutation_test([(1, 3), (2, 2), (3, 1)])
+        self.assertAlmostEqual(r, -1)
+        self.assertAlmostEqual(p, 2 / 6)
+        r, p = permutation_test([(1, 1), (2, 0), (3, 1)])
+        self.assertAlmostEqual(r, 0)
+        self.assertAlmostEqual(p, 1)
+
+    async def test_pooled_sql_recovers_to_annual_association(self):
+        import dashboard_server
+        question = "Is the correlation between falls and improved mobility significant across Ontario homes?"
+        table = self.scoped_workbook()
+        # Include the third home in this cohort, with one missing annual measure.
+        york = next(h for h in table.locations if h.name.startswith("York"))
+        series = table.locations.pop(york)
+        del series["falls rate"][2021]
+        table.locations[replace(york, province="Ontario")] = series
+        sql = """SELECT corr(a.rate, b.rate) AS r FROM cohort a JOIN cohort b
+                 ON a.place=b.place AND a.year=b.year
+                 WHERE a.metric='falls rate' AND b.metric='improved physical functioning in long-term care'"""
+        draft = {"references": ["E2"], "answer": "The relationship is significant in every year."}
+        steps = [("set_intent", {"goal": question}), ("run_sql", {"sql": sql}),
+                 ("post", {"message": "E1 has the pooled coefficient."}),
+                 ("finish", {"references": ["E1"], "answer": "The pooled result is significant."}),
+                 ("test_correlation", {"metrics": ["falls", "improved mobility"]}),
+                 ("finish", draft), ("endorse", draft)]
+        client = model_replay([json.dumps({"tool": t, "arguments": a}) for t, a in steps])
+        posts = []
+        with patch.object(dashboard_server, "build_client", return_value=client):
+            result = await dashboard_server.ask(question, table, "test", provider="openai",
+                                                 graph_dir=self.graph_dir, trace=posts.append)
+        self.assertEqual(result["mode"], "model")
+        self.assertEqual(result["status"], "accepted")
+        self.assertIn("No statistically significant", result["summary"])
+        self.assertIn("2021–2022 (2 homes)", result["summary"])
+        self.assertIn("2022–2023 (3 homes)", result["summary"])
+        self.assertTrue(any(p.tool == "finish" and "test_correlation" in p.content.result for p in posts))
 
     def test_significance_requires_evidence_at_draft_review_and_partial_delivery(self):
         work = Workspace("Compare two homes.", self.scoped_workbook(), self.graph_dir, 2, (), None, "cohere")
@@ -1437,6 +1574,38 @@ class BlackboardTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Gemini rejected the API", diagnostic)
         self.assertNotIn("raw-provider-message", diagnostic)
 
+    async def test_openai_check_and_dashboard_use_chat_completions(self):
+        import dashboard_server
+        try:
+            import httpx2 as httpx
+        except ImportError:
+            import httpx
+
+        requests = []
+
+        async def respond(client, request, **kwargs):
+            self.assertEqual(str(request.url), "https://api.openai.com/v1/chat/completions")
+            self.assertEqual(request.headers["authorization"], "Bearer mock-openai")
+            body = json.loads(request.content)
+            requests.append(body)
+            content = "OK" if len(requests) == 1 else '{"tool":"reply","arguments":{"message":"Hello."}}'
+            return httpx.Response(200, request=request, json={
+                "id": "chatcmpl-test", "object": "chat.completion", "model": body["model"], "created": 1,
+                "choices": [{"index": 0, "finish_reason": "stop",
+                             "message": {"role": "assistant", "content": content}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            })
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "mock-openai", "OPENAI_MODEL": ""}), patch.object(
+                httpx.AsyncClient, "send", respond):
+            key = api_key("openai")
+            await check_provider(key, "openai")
+            os.environ["OPENAI_MODEL"] = "test-override"
+            answer = await dashboard_server.ask("Hi", self.table, key, provider="openai", graph_dir=self.graph_dir)
+        self.assertEqual([r["model"] for r in requests], ["gpt-5.4-mini", "test-override"])
+        self.assertEqual(requests[1]["response_format"], {"type": "json_object"})
+        self.assertEqual((answer["mode"], answer["provider"], answer["summary"]), ("model", "OpenAI", "Hello."))
+
     async def test_provider_check_uses_a_fixed_prompt_and_closes_the_client(self):
         client = SimpleNamespace(create=AsyncMock(return_value=SimpleNamespace(content="OK")), close=AsyncMock())
         with patch("initial_design.providers.build_client", return_value=client) as build:
@@ -1522,6 +1691,14 @@ class BlackboardTests(unittest.IsolatedAsyncioTestCase):
                 await task
         self.assertTrue(transport.cancelled())
         self.assertTrue(closed.is_set())
+
+    def test_connection_check_detail_redacts_credentials_and_ignores_debug_fields(self):
+        from .providers import check_error_detail
+        body = [{"error": {"message": "Billing required.\nkey=private-token Bearer test-secret other-secret",
+                           "details": [{"message": "debug data"}]}}]
+        self.assertEqual(check_error_detail(body, "other-secret"),
+                         "Billing required. [redacted] [redacted] [redacted]")
+        self.assertEqual(check_error_detail({"error": {"status": "INVALID_ARGUMENT"}}, "key"), "")
 
     def test_gemini_diagnostic_reports_only_structured_request_fields(self):
         error = {"error": [{"error": {

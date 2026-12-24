@@ -45,14 +45,17 @@ class FacilityView:
         return f"Show {', '.join(self.metrics)} at {targets}{cohort[self.peer_scope]} {dates}"
 
 
-def coverage_gap(table, homes, metrics, years):
+def coverage_gap(table, homes, metrics, years, *, provinces=()):
     """Confirm an empty selection from indexed values, independent of model-proposed filters."""
-    targets = homes or tuple(h for h in table.locations if h.level == "Facility")
+    targets = homes or tuple(h for h in table.locations if h.level == "Facility"
+                             and (not provinces or h.province in provinces))
     available = {y for h in targets for m in metrics for y in table.locations[h].get(m, {})}
     if available.intersection(years):
         return None  # Even a single observation is useful. Keep partial tables and their gaps.
 
     subject = " and ".join(h.name for h in homes) if homes else "reporting homes"
+    if provinces:
+        subject += " in " + " and ".join(provinces)
     labels = [m.removesuffix(" in long-term care") for m in metrics]
     measures = " or ".join(labels) if len(labels) <= 2 else f"the {len(labels)} selected indicators"
     summary = f"This workbook has no reported rates for {measures} at {subject} in {fiscal_window(years)}."

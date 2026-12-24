@@ -370,15 +370,26 @@ def save_record_graph(directory: Path, rows: list[dict[str, str]], x: str, y: st
         FigureCanvasAgg(fig)
         ax = fig.subplots()
         values = [v for _, v in points]
-        if chart_type == "scatter":
+        horizontal = chart_type == "bars" and any(len(label) > 20 for label, _ in points)
+        if horizontal:
+            fig.set_size_inches(10, max(4, len(points) * 0.75 + 1.5))
+            bars = ax.barh(xs, values, color=_blue, height=0.62)
+            ax.set_yticks(xs, [fill(label, 36) for label, _ in points], fontsize=9)
+            ax.invert_yaxis()
+            ax.margins(x=0.18)
+            ax.bar_label(bars, fmt="%.2f", padding=5)
+            ax.spines[["top", "right", "left"]].set_visible(False)
+        elif chart_type == "scatter":
             ax.scatter(xs, values, color=_blue)
         elif chart_type == "line":
             ax.plot(xs, values, marker="o", color=_blue)
         else:
             ax.bar(xs, values, color=_blue)
-        if chart_type != "scatter":
+        if chart_type != "scatter" and not horizontal:
             ax.set_xticks(xs, [k for k, _ in points], rotation=35, ha="right")
-        ax.set(xlabel=x, ylabel=f"{y} ({unit})" if unit else y, title=fill(f"{place} — {title}" if place else title, 70))
+        value_label = f"{y} ({unit})" if unit else y
+        ax.set(xlabel=value_label if horizontal else x, ylabel="" if horizontal else value_label,
+               title=fill(f"{place} — {title}" if place else title, 70))
         fig.supxlabel(f"Source: {filename}", fontsize=9)
         _write_figure(fig, target, source_record)
     return target

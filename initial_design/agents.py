@@ -231,9 +231,12 @@ async def run(question: str, table: RateTable, *, max_queries: int | None = None
         work.trace = trace
         if result := work.coverage_board():
             return result
-        if work.view or (work.population_peers and not work.ambiguities and work.topic_indicators()):
+        if work.correlation_pair or work.view or (work.population_peers and not work.ambiguities and work.topic_indicators()):
             try:
-                if work.view:
+                if work.correlation_pair:
+                    result = await asyncio.to_thread(work.test_correlation, list(work.correlation_pair))
+                    work.record("analysis", "test_correlation", result)
+                elif work.view:
                     result = await asyncio.to_thread(work.read_view)
                     work.record("query", "indicator_series", result)
                 else:
