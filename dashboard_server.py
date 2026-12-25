@@ -290,7 +290,8 @@ def offline_followup(question: str, table: RateTable, history: tuple[dict, ...],
 async def ask(question: str, table: RateTable, key: str, *,
               history: tuple[dict, ...] = (), context: dict[str, str] | None = None,
               provider: str = DEFAULT_PROVIDER, graph_dir: Path | None = None,
-              trace: Trace | None = None, cancellation_token: CancellationToken | None = None) -> dict:
+              trace: Trace | None = None, cancellation_token: CancellationToken | None = None,
+              review_mode: str = "standard") -> dict:
     local_question = offline_followup(question, table, history, context or {})
     local_report = offline_peer_overview(local_question, table) if not key else None
     client = build_client(key, provider) if key else None
@@ -300,7 +301,7 @@ async def ask(question: str, table: RateTable, key: str, *,
         try:
             board = await run(question, table, client=client, graph_dir=graph_dir or DEFAULT_GRAPH_DIR,
                               history=history, context=context or {}, local_question=local_question, provider=provider,
-                              trace=trace, cancellation_token=cancellation_token)
+                              trace=trace, cancellation_token=cancellation_token, review_mode=review_mode)
         finally:
             if client is not None:
                 await client.close()
@@ -411,7 +412,8 @@ def make_handler(args, table: RateTable, key: str, *, output_dir: Path | None = 
                 self.end_headers()
                 self.send_event("started", requestId=request_id, dataset=table.filename)
                 result = await ask(question, table, key, history=tuple(history), context=card,
-                                   provider=args.provider, graph_dir=graph_dir, trace=observe, cancellation_token=token)
+                                   provider=args.provider, graph_dir=graph_dir, trace=observe, cancellation_token=token,
+                                   review_mode=getattr(args,"review_mode","standard"))
                 return 200, result
             except (asyncio.CancelledError, ConnectionError):
                 return 499, {"status": "cancelled"}
@@ -522,7 +524,7 @@ def make_handler(args, table: RateTable, key: str, *, output_dir: Path | None = 
                     else:
                         result = asyncio.run(ask(question, table, key, history=tuple(history),
                                                  context=card, provider=args.provider, graph_dir=graph_dir,
-                                                 trace=trace if args.trace else None))
+                                                 trace=trace if args.trace else None, review_mode=getattr(args,"review_mode","standard")))
                 except Exception:
                     print(scrub(traceback.format_exc(), key), file=sys.stderr, flush=True)
                     http_status = 502
@@ -532,6 +534,7 @@ def make_handler(args, table: RateTable, key: str, *, output_dir: Path | None = 
                     record = {
                         "startedAt": started_at, "dataset": table.filename,
                         "provider": args.provider if key else None, "model": configured_model,
+                        "reviewMode": getattr(args,"review_mode","standard"),
                         "elapsedSeconds": round(perf_counter() - start, 3),
                         "request": {"question": question, "history": history, "context": card},
                         "httpStatus": http_status, "response": result,
@@ -569,6 +572,8 @@ def main():
                         help="Save query records and graphs here instead of the dataset's default output directory.")
     parser.add_argument("--trace", action="store_true", help="Print public blackboard posts and model progress live in the terminal.")
     parser.add_argument("--provider", choices=PROVIDERS, default=DEFAULT_PROVIDER, help="Live model provider (default Gemini).")
+    parser.add_argument("--review-mode", choices=("standard","evidence_only","consolidated"), default="standard",
+                        help="Choose the shared blackboard verification and efficiency policy (default standard).")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--live", action="store_true", help="Require a key for the selected live provider.")
     modes.add_argument("--offline", action="store_true", help="Never use a model.")
@@ -596,7 +601,7 @@ def main():
     if output_dir:
         print(f"Query log: {output_dir / 'queries.jsonl'}", flush=True)
     mode = f"{PROVIDERS[args.provider][0]} {model_name(args.provider)}" if key else "offline, no model"
-    print(f"Mode: {mode}", flush=True)
+    print(f"Mode: {mode}; review policy: {args.review_mode}", flush=True)
     with ThreadingHTTPServer((HOST, port), make_handler(args, table, key, output_dir=output_dir)) as server:
         print(f"Open the dashboard at http://{HOST}:{server.server_port}/", flush=True)
         server.serve_forever()

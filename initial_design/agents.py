@@ -190,7 +190,8 @@ async def run(question: str, table: RateTable, *, max_queries: int | None = None
               client: ChatCompletionClient | None = None, graph_dir: Path = DEFAULT_GRAPH_DIR,
               history: tuple[dict, ...] = (), context: dict[str, str] | None = None,
               local_question: str | None = None, provider: str | None = None,
-              trace: Trace | None = None, cancellation_token: CancellationToken | None = None) -> Board:
+              trace: Trace | None = None, cancellation_token: CancellationToken | None = None,
+              review_mode: str = "standard") -> Board:
     cancellation_token = cancellation_token or CancellationToken()
     model_tools = client is not None and client.model_info["function_calling"]
     # Keep enough of the default budget for a local lookup and its annual follow-up.
@@ -202,7 +203,7 @@ async def run(question: str, table: RateTable, *, max_queries: int | None = None
     if model_tools:
         from .deliberation import collaborate
         board = await collaborate(question, table, client, graph_dir, max_queries - recovery_reads,
-                                  history, context, provider, trace, cancellation_token)
+                                  history, context, provider, trace, cancellation_token, review_mode=review_mode)
         board = board.model_copy(update={"max_queries": max_queries})
         if board.route == "coverage" or board.latest(Answer).status in {"accepted", "partial"} or board.query_count >= max_queries:
             return board

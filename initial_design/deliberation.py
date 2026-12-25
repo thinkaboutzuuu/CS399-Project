@@ -31,6 +31,8 @@ from .peer_report import make_artifacts
 from .prompts import ACTION_FORMAT, COORDINATOR, ROLES, SHARED
 from .providers import PROVIDERS, provider_error
 from .questions import _YEAR, match_metrics, metric_terms, selected_years
+from .verification import REVIEW_INSTRUCTION, REVIEW_ASSIGNMENT, evidence_review_state, review_tools
+from .workflow_policy import TOOL_POLICY, ModelBudgetExhausted, compact_state
 from .trends import Evidence, Query, RateTable, evaluate, fiscal_start, make_query, render
 
 
@@ -238,6 +240,9 @@ class Workspace:
                      route=self.route, resolved_question=self.resolved_question)
 
     async def call_model(self, role: str, client: ChatCompletionClient, messages, **options):
+        cap=getattr(self,"model_request_cap",None)
+        if cap is not None and self.model_requests >= cap:
+            raise ModelBudgetExhausted("Shared model-call cap reached.")
         self.model_requests += 1
         trace = self.trace
         if not trace:
@@ -275,6 +280,12 @@ class Workspace:
                             f"{self.provider_name} rejected a function-calling request with HTTP 422. Trying JSON tool requests.")
 
         # The model can select the same tools from text. Tool execution and validation stay local.
+        # Capability-first ordering is domain independent: semantic operations before raw
+        # SQL/row access, then orchestration actions; all original tools remain available.
+        if getattr(self, "review_mode", "standard") == "consolidated":
+            source_names={method.__name__ for method in self.source_methods()}
+            broad={"run_sql","read_rows","catalog"}
+            tools=sorted(tools,key=lambda t: 0 if t.name in source_names-broad else 1 if t.name in broad else 2)
         role_instruction, *conversation = messages
         schemas = []
         for tool in tools:
@@ -286,12 +297,12 @@ class Workspace:
                 params["properties"] = {key: params["properties"][key] for key in ("goal", "criteria", "deliverables")}
             params["additionalProperties"] = False
             schemas.append(schema)
-        prompt = role_instruction.content + "\n\n" + ACTION_FORMAT + "\n" + encoded(schemas)
+        prompt = role_instruction.content + "\n\n" + getattr(self, "action_format", ACTION_FORMAT) + "\n" + encoded(schemas)
         # Keep the board readable instead of escaping its JSON inside another JSON string.
         history = conversation[0].content
         if len(conversation) > 1:
             history += "\nAction history:\n" + encoded([message.model_dump() for message in conversation[1:]])
-        if self.last_failure and len(conversation) > 1:
+        if self.last_failure and len(conversation) > 1 and not (role == "evaluation" and getattr(self, "review_mode", "standard") in {"evidence_only", "consolidated"}):
             name, raw, reason = self.last_failure
             history += "\nCorrect the previous attempt or take a different action: " + encoded(
                 {"tool": name, "arguments": raw, "feedback": reason})
@@ -1436,12 +1447,24 @@ class Collaborator(RoutedAgent):
         super().__init__(ROLES[role])
         self.role, self.client, self.work = role, client, work
         self.actions = work.tools(role)
+        self.blinded_review = role == "evaluation" and getattr(work, "review_mode", "standard") in {"evidence_only", "consolidated"}
+        if self.blinded_review:
+            self.actions = review_tools(work, self.actions)
 
     @message_handler
     async def act(self, message: Assignment, ctx: MessageContext) -> None:
         work = self.work
-        messages = [SystemMessage(content=SHARED + "\n\n" + ROLES[self.role]),
-                    UserMessage(content=work.state() + "\nCurrent assignment: " + message.task, source="coordinator")]
+        instruction = getattr(work, "shared_prompt", SHARED) + "\n\n" + getattr(work, "role_prompts", ROLES)[self.role]
+        if getattr(work, "review_mode", "standard") == "consolidated":
+            instruction += "\n\n" + TOOL_POLICY
+        if self.blinded_review:
+            instruction += "\n\n" + REVIEW_INSTRUCTION
+            visible_state, assignment = evidence_review_state(work), REVIEW_ASSIGNMENT
+        else:
+            visible_state = compact_state(work) if getattr(work, "review_mode", "standard") == "consolidated" else work.state()
+            assignment = message.task
+        messages = [SystemMessage(content=instruction),
+                    UserMessage(content=visible_state + "\nCurrent assignment: " + assignment, source="coordinator")]
         work.yielded = False
         work.repeated_source = None
         consecutive_errors = format_errors = 0
@@ -1479,9 +1502,15 @@ class Collaborator(RoutedAgent):
 async def collaborate(question: str, table: RateTable, client: ChatCompletionClient, directory: Path, budget: int,
                       history: tuple[dict, ...] = (), context: dict[str, str] | None = None,
                       provider: str | None = None, trace: Trace | None = None,
-                      cancellation_token: CancellationToken | None = None) -> Board:
+                      cancellation_token: CancellationToken | None = None, *, workspace: Workspace | None = None,
+                      review_mode: str = "standard") -> Board:
     cancellation_token = cancellation_token or CancellationToken()
-    work = Workspace(question, table, directory, budget, history, context, provider, trace)
+    if review_mode not in {"standard", "evidence_only", "consolidated"}:
+        raise ValueError("Unknown review mode")
+    work = workspace if workspace is not None else Workspace(question, table, directory, budget, history, context, provider, trace)
+    work.review_mode = review_mode
+    if review_mode == "consolidated":
+        work.model_request_cap = getattr(work, "max_requests", min(24, 2 * budget + 6))
     if result := work.coverage_board():
         return result
     runtime = SingleThreadedAgentRuntime()
@@ -1521,7 +1550,10 @@ async def collaborate(question: str, table: RateTable, client: ChatCompletionCli
         nonlocal recovered_stall, repeated_turns, invalid_actions, format_errors
         # Planning is optional. A catalog-only run still has the original request to investigate.
         discovery_only = work.require_review and work.findings and not work.has_observations()
-        if recovered_stall or not (work.intent or work.named_places or work.cohort or discovery_only):
+        can_recover = work.intent or work.named_places or work.cohort or discovery_only
+        if getattr(work, "review_mode", "standard") == "consolidated":
+            can_recover = can_recover or bool(work.source_methods())
+        if recovered_stall or not can_recover:
             return False
         recovered_stall = True
         if work.approved:
@@ -1549,8 +1581,12 @@ async def collaborate(question: str, table: RateTable, client: ChatCompletionCli
             active_role = "coordinator"
             before = work.progress()
             # Only identical requests are blocked. Corrected calls still need the same schema.
-            messages = [SystemMessage(content=SHARED + "\n\n" + COORDINATOR),
-                        UserMessage(content=work.state(), source="board")]
+            instruction = getattr(work, "shared_prompt", SHARED) + "\n\n" + getattr(work, "coordinator_prompt", COORDINATOR)
+            consolidated = review_mode == "consolidated"
+            if consolidated:
+                instruction += "\n\n" + TOOL_POLICY
+            messages = [SystemMessage(content=instruction),
+                        UserMessage(content=compact_state(work) if consolidated else work.state(), source="board")]
             calls = await work.request_action("coordinator", client, messages, list(actions.values()), cancellation_token)
             try:
                 if not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], FunctionCall):
@@ -1650,6 +1686,8 @@ async def collaborate(question: str, table: RateTable, client: ChatCompletionCli
                 break
             if work.answer is not None:
                 break
+    except ModelBudgetExhausted:
+        work.record("coordinator", "model_budget_exhausted", "The shared model-call budget was reached; retain only verified evidence.")
     except asyncio.CancelledError:
         cancellation_token.cancel()
         # Let the cancelled contributor acknowledge its message before closing the queue.

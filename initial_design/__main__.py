@@ -25,6 +25,8 @@ async def main() -> None:
     add_data_arguments(parser)
     parser.add_argument("--max-queries", type=int, help="Maximum source reads (default 8 with a model, 2 offline).")
     parser.add_argument("--trace", action="store_true", help="Print each public blackboard post.")
+    parser.add_argument("--review-mode", choices=("standard", "evidence_only", "consolidated"), default="standard",
+                        help="Optional blinded evidence-only verification policy; same source tools and budget.")
     parser.add_argument("--graph-dir", type=Path, help="Override the default directory for this run's charts.")
     parser.add_argument("--provider", choices=PROVIDERS, default=DEFAULT_PROVIDER, help="Live model provider (default Gemini).")
     modes = parser.add_mutually_exclusive_group()
@@ -79,7 +81,7 @@ async def main() -> None:
         client = build_client(key, args.provider)
     try:
         board = await run(question, table, max_queries=args.max_queries, client=client, graph_dir=graph_dir,
-                          provider=args.provider)
+                          provider=args.provider, review_mode=args.review_mode)
     except OSError as error:
         parser.exit(1, f"Could not complete the run: {error}\n")
     except ModuleNotFoundError as error:
